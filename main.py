@@ -38,7 +38,6 @@ ADMIN_IDS = [
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 
-# Middleware: блокирует работу в группах и не пускает не-администраторов
 class AdminPrivateOnlyMiddleware(BaseMiddleware):
     async def __call__(
         self,
@@ -140,7 +139,6 @@ class ReportFSM(StatesGroup):
     waiting_for_mentor_mappings = State()
     waiting_for_mentor_file_before = State()
     waiting_for_mentor_file_after = State()
-    # Ветка Заход %
     waiting_for_zakhod_file = State()
     waiting_for_zakhod_group = State()
 
@@ -148,7 +146,6 @@ user_sessions = {}
 cached_group_posts = {}
 cached_text_posts = {}
 
-# ==================== УМНЫЙ МАТЧИНГ ТЕГОВ ====================
 def clean_fio_string(text: str) -> str:
     if not text or pd.isnull(text):
         return ""
@@ -302,7 +299,6 @@ def generate_zakhod_report_text(df_raw: pd.DataFrame, target_group: str) -> str:
     if not col_resp or not col_zakhod or not col_calls:
         raise ValueError("В файле не найдены обязательные столбцы (Ответственный, Всего заходов, Всего звонков).")
 
-    # Отбрасываем строку Итого и пустые строки
     df = df[df[col_resp].notnull()].copy()
     df = df[~df[col_resp].astype(str).str.lower().str.contains("итого")]
     if col_op:
@@ -312,7 +308,6 @@ def generate_zakhod_report_text(df_raw: pd.DataFrame, target_group: str) -> str:
     df["not_eval_num"] = df[col_not_eval].apply(clean_num_val) if col_not_eval else 0
     df["calls_num"] = df[col_calls].apply(clean_num_val)
 
-    # Расчет процента заходов по оператору
     def parse_op_pct(row):
         if col_zakhod_pct and pd.notnull(row[col_zakhod_pct]):
             val = clean_num_val(row[col_zakhod_pct])
@@ -322,7 +317,6 @@ def generate_zakhod_report_text(df_raw: pd.DataFrame, target_group: str) -> str:
 
     df["op_pct"] = df.apply(parse_op_pct, axis=1)
 
-    # Извлекаем номер группы и имя РГ из столбца Ответственный
     def extract_group_info(resp_str):
         s = str(resp_str).strip()
         m_num = re.search(r"(\d+)", s)
@@ -335,7 +329,6 @@ def generate_zakhod_report_text(df_raw: pd.DataFrame, target_group: str) -> str:
     df["group_num"] = [x[0] for x in parsed_info]
     df["group_lead"] = [x[1] for x in parsed_info]
 
-    # Агрегируем статистику по всем группам в файле
     groups_summary = []
     for g_num, g_df in df.groupby("group_num"):
         lead = g_df["group_lead"].iloc[0]
@@ -354,7 +347,6 @@ def generate_zakhod_report_text(df_raw: pd.DataFrame, target_group: str) -> str:
             "pct": pct
         })
 
-    # Сортируем группы от лучшей к худшей
     groups_summary.sort(key=lambda x: x["pct"], reverse=True)
 
     medals = ["🥇", "🥈", "🥉"]
@@ -376,7 +368,6 @@ def generate_zakhod_report_text(df_raw: pd.DataFrame, target_group: str) -> str:
         if g["group_num"] == target_group:
             target_idx = idx
 
-    # Блок акцента по выбранной группе
     if target_idx is not None:
         tg = groups_summary[target_idx]
         t_rank = target_idx + 1
@@ -395,10 +386,8 @@ def generate_zakhod_report_text(df_raw: pd.DataFrame, target_group: str) -> str:
         accent_text = "".join(accent_parts) + ". Держим темп и подтягиваем заходы!\n"
         lines.append(accent_text)
 
-    # Детализация по операторам целевой группы
     df_target = df[df["group_num"] == target_group].copy()
     if not df_target.empty and col_op:
-        # Убираем скобки и берем Фамилию Имя
         def short_fio(full_str):
             cleaned = clean_fio_string(full_str)
             parts = cleaned.split()
@@ -406,7 +395,6 @@ def generate_zakhod_report_text(df_raw: pd.DataFrame, target_group: str) -> str:
 
         df_target["short_name"] = df_target[col_op].apply(short_fio)
 
-        # ТОП-5 операторов
         df_top5 = df_target[df_target["calls_num"] > 0].sort_values(by="op_pct", ascending=False).head(5)
         if not df_top5.empty:
             lines.append(f"🔥 <b>ТОП-5 ОПЕРАТОРОВ {target_group} ГРУППЫ</b> (держат стандарт на максимум):")
@@ -419,7 +407,6 @@ def generate_zakhod_report_text(df_raw: pd.DataFrame, target_group: str) -> str:
                 )
             lines.append("")
 
-        # Зона внимания (< 50%)
         df_low = df_target[(df_target["calls_num"] > 0) & (df_target["op_pct"] < 50.0)].sort_values(by="op_pct", ascending=True)
         if not df_low.empty:
             lines.append("⚠️ <b>ЗОНА ВНИМАНИЯ</b> (тянут процент группы вниз — срочно исправляем):")
@@ -789,7 +776,7 @@ async def handle_group_number(message: Message, state: FSMContext):
     session["target_groups"] = [g.strip() for g in message.text.split(",") if g.strip()]
     report_type = session.get("type", "")
 
-    if report_type in ["Анализ группы", "Срез для группы"]:
+    if report_type in ["Анализ группы", "Срез для группы", "Отчет в группу неделя"]:
         await message.answer("Введите среднее (Конва) по ГП через пробел (например: 2.51):")
         await state.set_state(ReportFSM.waiting_for_gp_average)
     else:
@@ -847,6 +834,38 @@ async def callback_select_template(call: CallbackQuery, state: FSMContext):
     except Exception:
         pass
     await process_report(call.message, state, session, selected_template=tmpl_num)
+
+def parse_time_seconds_global(val):
+    if pd.isnull(val):
+        return 0
+    v = str(val).strip()
+    try:
+        if v.startswith("1900-01-"):
+            d_str, t_str = v.split(" ")
+            days = int(d_str.split("-")[2])
+            h, m, s = map(float, t_str.split(":"))
+            return days * 24 * 3600 + h * 3600 + m * 60 + s
+        elif "day" in v:
+            parts = v.split(" ")
+            days = int(parts[0])
+            h, m, s = map(float, parts[-1].split(":"))
+            return days * 24 * 3600 + h * 3600 + m * 60 + s
+        parts = v.split(":")
+        if len(parts) >= 3:
+            return float(parts[0]) * 3600 + float(parts[1]) * 60 + float(parts[2])
+    except Exception:
+        pass
+    return 0
+
+def format_seconds_global(seconds):
+    h = int(seconds // 3600)
+    m = int((seconds % 3600) // 60)
+    s = round(seconds % 60)
+    if s == 60:
+        s, m = 0, m + 1
+    if m == 60:
+        m, h = 0, h + 1
+    return f"{h:02d}:{m:02d}:{s:02d}"
 
 async def process_report(message: Message, state: FSMContext, session: dict, selected_template: str = "1"):
     df_all = session.get("df")
@@ -911,7 +930,25 @@ async def process_report(message: Message, state: FSMContext, session: dict, sel
         except Exception:
             real_avg_dozvon = None
 
-        admin_report_text = generate_admin_text(df_all, shtat, smena, gp_avg_text, real_avg_usp, real_avg_dozvon, target_group)
+        is_weekly_group = (report_type == "Отчет в группу неделя")
+
+        # Для недельного среза нормируем показатели каждого оператора на количество его смен
+        if is_weekly_group:
+            col_smen = next((c for c in df_target_full.columns if "смен" in str(c).lower()), None)
+            if col_smen:
+                smen_series = pd.to_numeric(df_target_full[col_smen].astype(str).str.replace(",", "."), errors="coerce").fillna(1)
+                smen_series = smen_series.apply(lambda x: x if x > 0 else 1)
+
+                for num_col in ["Успешные", "Всего", "ЗП"]:
+                    if num_col in df_target_full.columns:
+                        vals = pd.to_numeric(df_target_full[num_col].astype(str).str.replace(r"\s+", "", regex=True).str.replace(",", "."), errors="coerce").fillna(0)
+                        df_target_full[num_col] = vals / smen_series
+
+                for time_col in ["Рабочее время", "Время перерывов"]:
+                    if time_col in df_target_full.columns:
+                        secs = df_target_full[time_col].apply(parse_time_seconds_global)
+                        avg_secs = secs / smen_series
+                        df_target_full[time_col] = avg_secs.apply(format_seconds_global)
 
         columns_to_keep = [
             "ФИО",
@@ -926,7 +963,7 @@ async def process_report(message: Message, state: FSMContext, session: dict, sel
             "ЗП",
         ]
 
-        if report_type != "Срез для группы":
+        if report_type not in ["Срез для группы", "Отчет в группу неделя"]:
             if "Последнее действие" in df_all.columns:
                 columns_to_keep.append("Последнее действие")
 
@@ -935,6 +972,23 @@ async def process_report(message: Message, state: FSMContext, session: dict, sel
 
         image_bytes = render_dataframe_to_image(df_target, gp_avg_val, real_avg_usp, real_avg_dozvon)
         image_data = image_bytes.getvalue()
+
+        if is_weekly_group:
+            weekly_caption = f"📅 <b>Недельный срез по группе {target_group}</b> (в пересчёте на 1 смену)\nКонва по ГП: <b>{gp_avg_text}%</b>"
+            post_key = f"week_{message.chat.id}_{target_group}"
+            cached_group_posts[post_key] = {"img": image_data, "text": weekly_caption}
+
+            send_markup = InlineKeyboardMarkup(
+                inline_keyboard=[[InlineKeyboardButton(text="📤 Отправить в группу", callback_data=f"send_group:{post_key}")]]
+            )
+
+            await message.answer_photo(
+                photo=BufferedInputFile(image_data, filename="weekly_slice.jpg"),
+                caption=weekly_caption,
+                parse_mode="HTML",
+                reply_markup=send_markup,
+            )
+            continue
 
         group_post_text = build_group_message_text(template_body, df_target_full, selected_template, gp_avg_text)
 
@@ -953,6 +1007,7 @@ async def process_report(message: Message, state: FSMContext, session: dict, sel
                 reply_markup=send_markup,
             )
         else:
+            admin_report_text = generate_admin_text(df_all, shtat, smena, gp_avg_text, real_avg_usp, real_avg_dozvon, target_group)
             for chunk in split_text(admin_report_text):
                 await message.answer(chunk, parse_mode="HTML")
 
@@ -1137,41 +1192,11 @@ def generate_admin_text(df_all, shtat, smena, gp_avg, real_avg_usp=None, real_av
     over_100_calls = len(df[vsego_series >= 100])
     kpp_count = len(df[(avg_rab_mesto_series > 0) & (avg_rab_mesto_series <= 80)])
 
-    def time_to_seconds(t_str):
-        if pd.isnull(t_str):
-            return 0
-        v = str(t_str).strip()
-        try:
-            if v.startswith("1900-01-"):
-                d_str, time_part = v.split(" ")
-                days = int(d_str.split("-")[2])
-                h, m, s = map(float, time_part.split(":"))
-                return days * 24 * 3600 + h * 3600 + m * 60 + s
-            elif "day" in v:
-                parts = v.split(" ")
-                days = int(parts[0])
-                h, m, s = map(float, parts[-1].split(":"))
-                return days * 24 * 3600 + h * 3600 + m * 60 + s
-            parts = v.split(":")
-            if len(parts) >= 3:
-                return float(parts[0]) * 3600 + float(parts[1]) * 60 + float(parts[2])
-        except Exception:
-            pass
-        return 0
-
-    def format_seconds_to_time(seconds):
-        h = int(seconds // 3600)
-        m = int((seconds % 3600) // 60)
-        s = round(seconds % 60)
-        if s == 60:
-            s, m = 0, m + 1
-        if m == 60:
-            m, h = 0, h + 1
-        return f"{h}:{m:02d}:{s:02d}"
-
-    total_seconds = df["Рабочее время"].apply(time_to_seconds).sum() if "Рабочее время" in df.columns else 0
+    total_seconds = df["Рабочее время"].apply(parse_time_seconds_global).sum() if "Рабочее время" in df.columns else 0
     avg_seconds = total_seconds / fact_vyhod_count if fact_vyhod_count > 0 else 0
-    prod_hours_str = format_seconds_to_time(avg_seconds)
+    prod_hours_str = format_seconds_global(avg_seconds).lstrip("0")
+    if prod_hours_str.startswith(":"):
+        prod_hours_str = "0" + prod_hours_str
 
     admin_report = f"""<b>КЦ УД {target_group} Солянка прочее</b>
 % усп. по дозвону - <b>{avg_usp_dozvon:.2f}%</b>
@@ -1229,28 +1254,6 @@ def render_dataframe_to_image(df_original, gp_avg=0.0, real_avg_usp=None, real_a
 
     display_df = df.copy()
 
-    def parse_time_seconds(val):
-        if pd.isnull(val):
-            return 0
-        v = str(val).strip()
-        try:
-            if v.startswith("1900-01-"):
-                d_str, t_str = v.split(" ")
-                days = int(d_str.split("-")[2])
-                h, m, s = map(float, t_str.split(":"))
-                return days * 24 * 3600 + h * 3600 + m * 60 + s
-            elif "day" in v:
-                parts = v.split(" ")
-                days = int(parts[0])
-                h, m, s = map(float, parts[-1].split(":"))
-                return days * 24 * 3600 + h * 3600 + m * 60 + s
-            parts = v.split(":")
-            if len(parts) >= 3:
-                return float(parts[0]) * 3600 + float(parts[1]) * 60 + float(parts[2])
-        except Exception:
-            pass
-        return 0
-
     def fix_time_format(val):
         if pd.isnull(val):
             return ""
@@ -1295,7 +1298,7 @@ def render_dataframe_to_image(df_original, gp_avg=0.0, real_avg_usp=None, real_a
             else:
                 display_df[col] = display_df[col].apply(safe_str)
 
-    fig, ax = plt.subplots(figsize=(26, len(df) * 0.48 + 1.6))
+    fig, ax = plt.subplots(figsize=(26, len(df) * 0.45 + 1.6))
     ax.axis("off")
     cols_count = len(display_df.columns)
     col_widths = [0.22] + [0.78 / (cols_count - 1)] * (cols_count - 1)
@@ -1309,7 +1312,7 @@ def render_dataframe_to_image(df_original, gp_avg=0.0, real_avg_usp=None, real_a
     )
     table.auto_set_font_size(False)
     table.set_fontsize(11)
-    table.scale(1.15, 2.1)
+    table.scale(1.15, 2.0)
 
     rwg_cmap = mcolors.LinearSegmentedColormap.from_list("rwg", ["#f4cccc", "#ffffff", "#77c38d"])
     norm_dict = {}
@@ -1356,10 +1359,10 @@ def render_dataframe_to_image(df_original, gp_avg=0.0, real_avg_usp=None, real_a
                 if col == "ФИО" or col == usp_col:
                     bg_color = get_usp_color(row_usp_val)
                 elif col == "Рабочее время":
-                    sec = parse_time_seconds(val)
+                    sec = parse_time_seconds_global(val)
                     bg_color = "#77c38d" if sec >= 4 * 3600 else "#f4cccc"
                 elif col == "Время перерывов":
-                    sec = parse_time_seconds(val)
+                    sec = parse_time_seconds_global(val)
                     bg_color = "#77c38d" if sec < 2 * 3600 else "#f4cccc"
                 elif col == "Категория":
                     bg_color = "#ffffff"
@@ -1375,8 +1378,10 @@ def render_dataframe_to_image(df_original, gp_avg=0.0, real_avg_usp=None, real_a
                 cell_text = table[(j, i)].get_text()
                 cell_text.set_horizontalalignment("left")
 
+    # Адаптивный DPI, чтобы не превышать лимит Telegram (сумма сторон <= 10000 px) при 45+ строках
+    target_dpi = 150 if len(df) > 30 else 230
     buf = io.BytesIO()
-    plt.savefig(buf, format="jpeg", bbox_inches="tight", dpi=250)
+    plt.savefig(buf, format="jpeg", bbox_inches="tight", dpi=target_dpi)
     buf.seek(0)
     plt.close()
     return buf
@@ -1392,42 +1397,8 @@ async def process_comparative_report(message: Message, df: pd.DataFrame, is_week
     df["Группа"] = df["Ответственный"].astype(str).str.extract(r"(\d{2})")
     df = df.dropna(subset=["Группа"])
 
-    def time_to_seconds(t_str):
-        if pd.isnull(t_str):
-            return 0
-        v = str(t_str).strip()
-        try:
-            if v.startswith("1900-01-"):
-                d_str, time_part = v.split(" ")
-                days = int(d_str.split("-")[2])
-                h, m, s = map(float, time_part.split(":"))
-                return days * 24 * 3600 + h * 3600 + m * 60 + s
-            elif "day" in v:
-                parts = v.split(" ")
-                days = int(parts[0])
-                h, m, s = map(float, parts[-1].split(":"))
-                return days * 24 * 3600 + h * 3600 + m * 60 + s
-            parts = v.split(":")
-            if len(parts) >= 3:
-                return float(parts[0]) * 3600 + float(parts[1]) * 60 + float(parts[2])
-        except Exception:
-            pass
-        return 0
-
-    def format_seconds_to_time(seconds):
-        if pd.isnull(seconds):
-            return "0:00:00"
-        h = int(seconds // 3600)
-        m = int((seconds % 3600) // 60)
-        s = round(seconds % 60)
-        if s == 60:
-            s, m = 0, m + 1
-        if m == 60:
-            m, h = 0, h + 1
-        return f"{h}:{m:02d}:{s:02d}"
-
-    df["Рабочее_сек"] = df.get("Рабочее время", pd.Series([0] * len(df))).apply(time_to_seconds)
-    df["Перерыв_сек"] = df.get("Время перерывов", pd.Series([0] * len(df))).apply(time_to_seconds)
+    df["Рабочее_сек"] = df.get("Рабочее время", pd.Series([0] * len(df))).apply(parse_time_seconds_global)
+    df["Перерыв_сек"] = df.get("Время перерывов", pd.Series([0] * len(df))).apply(parse_time_seconds_global)
 
     def clean_num(col_name):
         if col_name in df.columns:
@@ -1479,8 +1450,8 @@ async def process_comparative_report(message: Message, df: pd.DataFrame, is_week
     final_df["Заявок\nна ОП"] = grouped["ЗАЯВОК НА ОП"].apply(lambda x: f"{x:.2f}")
     final_df["Успеш\n-ные"] = grouped["УСПЕШНЫЕ"].astype(int)
     final_df["Успешек\nна ОП"] = grouped["УСПЕШЕК НА ОП"].apply(lambda x: f"{x:.2f}")
-    final_df["Прод. время\nна ОП"] = grouped["Продуктивное_сек_оп"].apply(format_seconds_to_time)
-    final_df["Перерывы\nна ОП"] = grouped["Перерыв_сек_оп"].apply(format_seconds_to_time)
+    final_df["Прод. время\nна ОП"] = grouped["Продуктивное_сек_оп"].apply(lambda s: format_seconds_global(s).lstrip("0") or "0:00:00")
+    final_df["Перерывы\nна ОП"] = grouped["Перерыв_сек_оп"].apply(lambda s: format_seconds_global(s).lstrip("0") or "0:00:00")
     final_df["% у раб.\nместа"] = grouped["У_раб_места"].apply(lambda x: f"{x:.2f}%")
     final_df["% дозвона"] = grouped["% ДОЗВОНА"].apply(lambda x: f"{x:.2f}%")
     final_df["Оплата"] = grouped["ОПЛАТА"].apply(lambda x: f"{x:.2f}")
@@ -1512,8 +1483,8 @@ async def process_comparative_report(message: Message, df: pd.DataFrame, is_week
         "Заявок\nна ОП": f"{total_zayavok_op:.2f}",
         "Успеш\n-ные": int(total_uspeshnye),
         "Успешек\nна ОП": f"{total_uspeshek_op:.2f}",
-        "Прод. время\nна ОП": format_seconds_to_time(total_prod_op),
-        "Перерывы\nна ОП": format_seconds_to_time(total_pereryv_op),
+        "Прод. время\nна ОП": format_seconds_global(total_prod_op).lstrip("0") or "0:00:00",
+        "Перерывы\nна ОП": format_seconds_global(total_pereryv_op).lstrip("0") or "0:00:00",
         "% у раб.\nместа": f"{total_rab_mesto:.2f}%",
         "% дозвона": f"{total_dozvon:.2f}%",
         "Оплата": f"{total_zp:.2f}",
@@ -1558,8 +1529,9 @@ async def process_comparative_report(message: Message, df: pd.DataFrame, is_week
                     bg_color = mcolors.to_hex(rwg_cmap(norms[col_name](val)))
             table[(j, i)].set_facecolor(bg_color)
 
+    target_dpi = 150 if len(final_df) > 30 else 230
     buf = io.BytesIO()
-    plt.savefig(buf, format="jpeg", bbox_inches="tight", dpi=250)
+    plt.savefig(buf, format="jpeg", bbox_inches="tight", dpi=target_dpi)
     buf.seek(0)
     plt.close()
     await message.answer_photo(
