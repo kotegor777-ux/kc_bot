@@ -1298,25 +1298,35 @@ def render_dataframe_to_image(df_original, gp_avg=0.0, real_avg_usp=None, real_a
             else:
                 display_df[col] = display_df[col].apply(safe_str)
 
-    # Оптимальные пропорции холста без лишней растяжки по ширине
-    fig_w = 18
-    fig_h = max(3.0, len(df) * 0.38 + 1.0)
+    # Аккуратные переносы для длинных названий колонок в шапке
+    header_map = {
+        "Рабочее время": "Рабочее\nвремя",
+        "Время перерывов": "Время\nперерывов",
+        "% у рабочего места": "% у раб.\nместа",
+        "% дозвона до человека": "% дозвона\nдо чел.",
+        "% успешных по дозвону": "% усп. по\nдозвону",
+        "Последнее действие": "Последнее\nдействие",
+    }
+    pretty_headers = [header_map.get(c, c) for c in display_df.columns]
+
+    fig_w = 22
+    fig_h = max(3.2, len(df) * 0.40 + 1.2)
     fig, ax = plt.subplots(figsize=(fig_w, fig_h))
     ax.axis("off")
 
     cols_count = len(display_df.columns)
-    col_widths = [0.25] + [0.75 / (cols_count - 1)] * (cols_count - 1)
+    col_widths = [0.26] + [0.74 / (cols_count - 1)] * (cols_count - 1)
 
     table = ax.table(
         cellText=display_df.values,
-        colLabels=display_df.columns,
+        colLabels=pretty_headers,
         loc="center",
         cellLoc="center",
         colWidths=col_widths,
     )
     table.auto_set_font_size(False)
-    table.set_fontsize(10)
-    table.scale(1.0, 1.8)
+    table.set_fontsize(8.5)
+    table.scale(1.0, 1.85)
 
     rwg_cmap = mcolors.LinearSegmentedColormap.from_list("rwg", ["#f4cccc", "#ffffff", "#77c38d"])
     norm_dict = {}
@@ -1343,11 +1353,13 @@ def render_dataframe_to_image(df_original, gp_avg=0.0, real_avg_usp=None, real_a
             return "#77c38d"
 
     for i, col in enumerate(df.columns):
-        table[(0, i)].get_text().set_fontsize(9.5)
-        table[(0, i)].set_facecolor("#d9d2e9")
-        table[(0, i)].get_text().set_color("black")
-        table[(0, i)].get_text().set_weight("bold")
-        table[(0, i)].set_linewidth(0.6)
+        header_cell = table[(0, i)]
+        header_cell.get_text().set_fontsize(8.0)
+        header_cell.set_facecolor("#d9d2e9")
+        header_cell.get_text().set_color("black")
+        header_cell.get_text().set_weight("bold")
+        header_cell.set_linewidth(0.5)
+        header_cell.set_height(header_cell.get_height() * 1.35)
 
         for j in range(len(df)):
             is_avg_row = (df.iloc[j]["ФИО"] == "СРЕДНЕЕ")
@@ -1378,15 +1390,14 @@ def render_dataframe_to_image(df_original, gp_avg=0.0, real_avg_usp=None, real_a
 
             cell = table[(j + 1, i)]
             cell.set_facecolor(bg_color)
-            cell.set_linewidth(0.6)
+            cell.set_linewidth(0.5)
 
         if col == "ФИО":
             for j in range(len(df) + 1):
                 cell_text = table[(j, i)].get_text()
                 cell_text.set_horizontalalignment("left")
 
-    # Динамический расчёт DPI: вписываем сумму сторон строго в 9500 px (лимит Telegram — 10000 px)
-    max_dpi_by_sum = int(9200 / (fig_w + fig_h))
+    max_dpi_by_sum = int(9300 / (fig_w + fig_h))
     optimal_dpi = min(220, max(130, max_dpi_by_sum))
 
     buf = io.BytesIO()
