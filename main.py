@@ -1863,11 +1863,23 @@ def weekly_focus(frame, group):
     return "\n".join(lines)
 
 
+async def send_rating_summary(message, ranking, source):
+    await message.answer(f"{source}\n\n{summary(ranking, '47')}")
+    categories = counts(ranking, "47")
+    if not sum(categories):
+        return
+    chart = rating_chart("47 группа · категории", [
+        (f"Категория {number}", count) for number, count in enumerate(categories, 1)
+    ])
+    await message.answer_photo(BufferedInputFile(chart, filename="rating-categories.png"))
+
+
 @dp.message(F.text == "Рейтинг 8 кластер")
 async def open_kpi(message: Message, state: FSMContext):
     await state.clear()
+    await state.set_state(ReportFSM.waiting_for_rating_file)
     buttons = [InlineKeyboardButton(text=label, callback_data=f"kpi:{key}") for key, label in KPI_ACTIONS.items()]
-    await message.answer("Рейтинг 8 кластер · 47 группа", reply_markup=InlineKeyboardMarkup(
+    await message.answer("Рейтинг 8 кластер · 47 группа\nПришли месячный Excel, чтобы сразу получить сводку и диаграмму, или выбери отчёт ниже.", reply_markup=InlineKeyboardMarkup(
         inline_keyboard=[buttons[i:i + 2] for i in range(0, len(buttons), 2)]
     ))
 
@@ -1881,8 +1893,8 @@ async def upload_rating(message: Message, state: FSMContext):
     except (ValueError, OSError, BadZipFile, TelegramAPIError) as exc:
         await message.answer(f"Ошибка Excel. {exc}")
         return
+    await send_rating_summary(message, ranking, name)
     await state.clear()
-    await message.answer(f"{name}\n\n{summary(ranking, '47')}")
 
 
 @dp.message(ReportFSM.waiting_for_staff_plan, F.text)
@@ -1941,14 +1953,16 @@ async def show_kpi(call: CallbackQuery, state: FSMContext):
     dated = sorted((key for key in snapshots if len(key) == 2), key=lambda key: key[1])
     latest = dated[-1] if dated else next(reversed(snapshots), None)
     if latest is None:
-        await call.message.answer("Сначала загрузи месячный Excel.")
+        await state.set_state(ReportFSM.waiting_for_rating_file)
+        await call.message.answer("Пришли месячный Excel. Бот сразу покажет сводку и диаграмму.")
         return
     name, ranking = snapshots[latest]
     group = "47"
     report = f"{name}\n\n{summary(ranking, group)}"
     chart = None
     if action == "summary":
-        chart = rating_chart("47 группа · категории", [(f"Категория {i}", n) for i, n in enumerate(counts(ranking, group), 1)])
+        await send_rating_summary(call.message, ranking, name)
+        return
     elif action == "growth":
         report = f"{name}\n\n{growth(ranking, group)}"
     elif action == "project":
@@ -2164,7 +2178,10 @@ def focus_menu(period):
 async def open_focus(message: Message, state: FSMContext):
     await state.clear()
     month = message.text == "Результаты за месяц"
-    await message.answer("Результаты за месяц" if month else "Фокусировка · неделя",
+    if month:
+        await state.set_state(ReportFSM.waiting_for_focus_file)
+        await state.update_data(focus_kind="slice", focus_period="Месяц")
+    await message.answer("Результаты за месяц · пришли Excel для среза или выбери отчёт ниже." if month else "Фокусировка · неделя",
                          reply_markup=focus_menu("Месяц" if month else "Неделя"))
 
 
@@ -2287,10 +2304,26 @@ async def upload_focus(message: Message, state: FSMContext):
             for chunk in split_text(text):
                 await message.answer(chunk)
             focus_data.setdefault(message.chat.id, {})[(period, kind)] = (source, text)
+            if period == "Месяц" and kind == "slice":
+                try:
+                    ranking = remember_rating(message.chat.id, frame, source)
+                except (ValueError, KeyError) as exc:
+                    await message.answer(f"Срез готов. Для сводки KPI нужна выгрузка из «Портянки». {exc}")
+                else:
+                    await send_rating_summary(message, ranking, source)
     except (ValueError, KeyError, OSError, BadZipFile, TelegramAPIError) as exc:
         await message.answer(f"Ошибка Excel. {exc}\nПришли исправленный файл.")
         return
     await state.clear()
+
+
+
+@dp.message(F.document)
+async def explain_report_upload(message: Message):
+    await message.answer(
+        "Файл получен. Для месячного KPI нажми «Рейтинг 8 кластер» и отправь Excel ещё раз. "
+        "Для месячного среза выбери «Результаты за месяц»."
+    )
 
 
 async def main():
