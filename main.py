@@ -128,7 +128,8 @@ main_kb = ReplyKeyboardMarkup(
         [KeyboardButton(text="Заход %"), KeyboardButton(text="Срез для наставников")],
         [KeyboardButton(text="Анализ группы"), KeyboardButton(text="Сравнительный по ГП")],
         [KeyboardButton(text="Отчет в группу неделя"), KeyboardButton(text="Сравнительный по ГП неделя")],
-        [KeyboardButton(text="📊 KPI и фокусировка")],
+        [KeyboardButton(text="Рейтинг 8 кластер"), KeyboardButton(text="Фокусировка")],
+        [KeyboardButton(text="Результаты за месяц")],
         [KeyboardButton(text="Загрузить базу тегов"), KeyboardButton(text="⚙️ Редактировать шаблоны")]
     ],
     resize_keyboard=True,
@@ -148,11 +149,14 @@ class ReportFSM(StatesGroup):
     waiting_for_mentor_file_after = State()
     waiting_for_zakhod_file = State()
     waiting_for_zakhod_group = State()
+
     waiting_for_rating_file = State()
     waiting_for_staff_plan = State()
     waiting_for_operator = State()
     waiting_for_cp = State()
     waiting_for_cp_file = State()
+
+    waiting_for_focus_file = State()
 
 user_sessions = {}
 recent_files = {}
@@ -339,11 +343,7 @@ async def handle_zakhod_group(message: Message, state: FSMContext):
         await message.answer("Доступные группы: " + ", ".join(sorted(set(group_numbers(df).dropna()), key=int)))
         return
     try:
-        report_text, chart_groups = generate_zakhod_report_text(df, target_group, with_chart=True)
-        chart = rating_chart("Заходы по группам", [(f"{g['group_num']} группа", g["pct"]) for g in chart_groups[:12] if g["eval_calls"] > 0], f"{target_group} группа", "%")
-        focus_data.setdefault(message.chat.id, {})["заходы:" + target_group] = chart
-        if chart:
-            await message.answer_photo(BufferedInputFile(chart, filename="zahody.png"))
+        report_text = generate_zakhod_report_text(df, target_group)
         post_key = uuid4().hex
         cached_text_posts[post_key] = report_text if target_group == "47" else None
 
@@ -365,7 +365,7 @@ def fmt_int_space(val) -> str:
 def fmt_pct_comma(val) -> str:
     return f"{val:.2f}%".replace(".", ",")
 
-def generate_zakhod_report_text(df_raw: pd.DataFrame, target_group: str, *, with_chart=False):
+def generate_zakhod_report_text(df_raw: pd.DataFrame, target_group: str, *, focus=False):
     df = df_raw.copy()
     df.columns = [str(c).strip() for c in df.columns]
 
@@ -496,7 +496,13 @@ def generate_zakhod_report_text(df_raw: pd.DataFrame, target_group: str, *, with
                     f"({fmt_int_space(row['zakhod_num'])} заходов | {fmt_int_space(row['calls_num'])} зв.)"
                 )
 
-    return ("\n".join(lines).strip(), groups_summary) if with_chart else "\n".join(lines).strip()
+    if focus:
+        evaluated = df_target["calls_num"] - df_target["not_eval_num"]
+        df_target = df_target.assign(evaluated=evaluated)
+        df_target = df_target[df_target["evaluated"].gt(0)].copy()
+        df_target["op_pct"] = df_target["zakhod_num"] / df_target["evaluated"] * 100
+        return groups_summary, df_target.sort_values("op_pct"), col_op
+    return "\n".join(lines).strip()
 
 @dp.callback_query(F.data.startswith("send_text_group:"))
 async def callback_send_text_to_group(call: CallbackQuery):
@@ -837,12 +843,6 @@ async def use_salary(message, state, session, df):
     session["df"] = df
     report_type = session.get("type", "")
     if "Сравнительный" in report_type:
-        name = recent_files.get((message.chat.id, "неделя" in report_type), (None, None))[1]
-        if name and salary_period(name) and salary_period(name)[0].endswith("-01"):
-            try:
-                remember_rating(message.chat.id, df, name)
-            except ValueError:
-                pass
         await process_comparative_report(message, df.copy(), "неделя" in report_type)
         await state.clear()
     else:
@@ -1129,11 +1129,6 @@ async def process_report(message: Message, state: FSMContext, session: dict, sel
                 parse_mode="HTML",
                 reply_markup=send_markup,
             )
-            focus = weekly_focus(df_target_full, target_group)
-            name = recent_files.get((message.chat.id, True), (None, None))[1]
-            focus = f"{name or 'Недельная выгрузка'}\n{focus}"
-            focus_data.setdefault(message.chat.id, {})["неделя:" + target_group] = focus
-            await message.answer(focus)
             continue
 
         group_post_text = build_group_message_text(template_body, df_target_full, selected_template, gp_avg_text)
@@ -1602,7 +1597,7 @@ def render_dataframe_to_image(df_original, gp_avg=0.0, real_avg_usp=None, real_a
     plt.close()
     return buf
 
-async def process_comparative_report(message: Message, df: pd.DataFrame, is_weekly: bool):
+async def process_comparative_report(message: Message, df: pd.DataFrame, is_weekly: bool, *, focus_period=None, source=None):
     df.columns = [str(c).strip() for c in df.columns]
     rename_dict = {}
     for col in df.columns:
@@ -1628,7 +1623,7 @@ async def process_comparative_report(message: Message, df: pd.DataFrame, is_week
     df["Успешные_num"] = clean_num("Успешные")
     df["Всего_num"] = clean_num("Всего")
     df["Недозвон_num"] = clean_num("Недозвон")
-    df["Некор_num"] = clean_num("Некоректные")
+    df["Некор_num"] = clean_num("Некоректные") if focus_period else (clean_num("Некорректные") if "Некорректные" in df.columns else clean_num("Некор"))
     df["Смен_num"] = clean_num("Смен")
     df["ЗП_num"] = clean_num("ЗП")
     df["У_раб_места_num"] = clean_num("% у рабочего места")
@@ -1694,13 +1689,12 @@ async def process_comparative_report(message: Message, df: pd.DataFrame, is_week
     total_dozvon = ((total_obrabotano - total_nedozvon) / total_obrabotano * 100) if total_obrabotano > 0 else 0
     total_oplata_op = total_zp / total_smen if total_smen > 0 else 0
 
-    comparable = grouped.dropna(subset=["CR%"]).sort_values("CR%", ascending=False)
-    target = comparable[comparable["Группа"].eq("47")]
-    if not target.empty:
+    if focus_period and grouped["Группа"].eq("47").any() and grouped.loc[grouped["Группа"].eq("47"), "CR%"].notna().any():
+        comparable = grouped.dropna(subset=["CR%"]).sort_values("CR%", ascending=False)
+        target = comparable[comparable["Группа"].eq("47")]
         row = target.iloc[0]
         leader = comparable.iloc[0]
-        label = "неделя" if is_weekly else "день"
-        source = recent_files.get((message.chat.id, is_weekly), (None, None))[1]
+        label = focus_period
         text = (f"Сравнительный по ГП · {source or label}\n"
                 f"47 группа · конверсия {fmt_pct_comma(row['CR%'])} · кластер {fmt_pct_comma(total_cr)}\n"
                 f"Лидер · {leader['Группа']} группа, {fmt_pct_comma(leader['CR%'])}\n"
@@ -1716,8 +1710,7 @@ async def process_comparative_report(message: Message, df: pd.DataFrame, is_week
             drivers.append(f"конверсию до {fmt_pct_comma(total_cr)} через разбор звонков")
         if drivers:
             text += "\nНа контроле — " + ", ".join(drivers) + "."
-        if is_weekly:
-            focus_data.setdefault(message.chat.id, {})["сравнение"] = text
+        focus_data.setdefault(message.chat.id, {})[(focus_period, "comp")] = (source, text)
         await message.answer(text)
 
     itogo_row = {
@@ -1781,7 +1774,7 @@ async def process_comparative_report(message: Message, df: pd.DataFrame, is_week
     plt.close()
     await message.answer_photo(
         photo=BufferedInputFile(buf.read(), filename="comp.jpg"),
-        caption=f"Сравнительный {'(Неделя)' if is_weekly else '(День)'}",
+        caption=f"Сравнение по ГП · {focus_period}" if focus_period else f"Сравнительный {'(Неделя)' if is_weekly else '(День)'}",
     )
 
 focus_data = {}
@@ -1791,9 +1784,10 @@ KPI_ACTIONS = {
     "project": "Рейтинг ГП",
     "growth": "Зоны роста",
     "change": "Динамика",
-    "focus": "Собрать фокусировку",
+    "operators": "Рейтинг операторов",
+    "charts": "Диаграммы рейтинга",
     "staff": "Набор и увольнения",
-    "upload": "Загрузить месячный Excel",
+    "upload": "Загрузить портянку",
     "operator": "Карточка оператора",
     "cp": "ЦП рейт",
 }
@@ -1866,11 +1860,11 @@ def weekly_focus(frame, group):
     return "\n".join(lines)
 
 
-@dp.message(F.text == "📊 KPI и фокусировка")
+@dp.message(F.text == "Рейтинг 8 кластер")
 async def open_kpi(message: Message, state: FSMContext):
     await state.clear()
     buttons = [InlineKeyboardButton(text=label, callback_data=f"kpi:{key}") for key, label in KPI_ACTIONS.items()]
-    await message.answer("KPI и фокусировка · 47 группа", reply_markup=InlineKeyboardMarkup(
+    await message.answer("Рейтинг 8 кластер · 47 группа", reply_markup=InlineKeyboardMarkup(
         inline_keyboard=[buttons[i:i + 2] for i in range(0, len(buttons), 2)]
     ))
 
@@ -1905,7 +1899,8 @@ async def save_staff_plan(message: Message, state: FSMContext):
             f"Ещё в плане {planned}, набор {hires}.\n"
             f"Итого {total} увольнений, {fmt_pct_comma(total / size * 100)} от исходного штата "
             f"или {fmt_pct_comma(total / remaining * 100)} от прогнозного штата ({remaining} человек).{reason}")
-    focus_data.setdefault(message.chat.id, {})["штат"] = plan
+    period = (await state.get_data()).get("staff_period", "Неделя")
+    focus_data.setdefault(message.chat.id, {})[(period, "staff")] = (None, plan)
     await state.clear()
     await message.answer(plan)
 
@@ -1915,6 +1910,7 @@ async def show_kpi(call: CallbackQuery, state: FSMContext):
     await call.answer()
     action = call.data.split(":", 1)[1]
     chat = call.message.chat.id
+    await state.clear()
     if action == "upload":
         await state.set_state(ReportFSM.waiting_for_rating_file)
         await call.message.answer("Пришли Excel с 1-го числа месяца по дату среза. Для сравнения загрузи и предыдущий срез отдельным файлом.")
@@ -1972,14 +1968,23 @@ async def show_kpi(call: CallbackQuery, state: FSMContext):
         report += "\n".join(f"Категория {i}  {a} → {b} ({b-a:+})" for i, (a, b) in enumerate(zip(old, new), 1))
         report += f"\nУлучшили категорию: {(moves['Категория_после'] < moves['Категория_до']).sum()}"
         report += f"\nСнизили категорию: {(moves['Категория_после'] > moves['Категория_до']).sum()}"
-    elif action == "focus":
-        data = focus_data.get(chat, {})
-        sections = [report, growth(ranking, group)]
-        sections.extend(data[key] for key in ("сравнение", "неделя:47", "штат") if key in data)
-        chart = data.get("заходы:47")
-        if chart:
-            sections.append("План по заходам: разобрать начала звонков групп выше 85%, закрепить операторов за наставниками и проверять повторные звонки после обратной связи в ту же смену.")
-        report = "\n\n".join(sections)
+    elif action == "operators":
+        await call.message.answer_photo(BufferedInputFile(operator_rating_image(ranking, name), filename="rating.png"))
+        return
+    elif action == "charts":
+        groups = ("17", "31", "47", "29")
+        shares = []
+        premiums = []
+        for number in groups:
+            categories = counts(ranking, number)
+            if sum(categories):
+                shares.append((f"{number} группа", sum(categories[:3]) / sum(categories) * 100))
+                premiums.append((f"{number} группа", sum(n * rate for n, rate in zip(categories, (2000, 1300, 600, 0, 0)))))
+        for title, values, suffix in (("Доля ТОП‑1–3", shares, "%"), ("Премия СВ, ₽", premiums, "")):
+            image = rating_chart(title, values, "47 группа", suffix)
+            if image:
+                await call.message.answer_photo(BufferedInputFile(image, filename="rating-chart.png"))
+        return
     for chunk in split_text(report):
         await call.message.answer(chunk)
     if chart:
@@ -2009,12 +2014,26 @@ async def show_operator(message: Message, state: FSMContext):
     shifts = clean_num_val(row["Смен"])
     hours = format_seconds_global(parse_time_seconds_global(row["Рабочее время"]) / shifts) if shifts > 0 else "—"
     gap = money(row["До перехода"]) if pd.notna(row["До перехода"]) else "верхняя категория"
+    peers = ranking[ranking["Группа"].eq("47")]
+    peer_shifts = peers["Смен"].apply(clean_num_val).sum()
+    priorities = []
+    if shifts > 0 and peer_shifts > 0:
+        time = parse_time_seconds_global(row["Рабочее время"]) / shifts
+        avg_time = peers["Рабочее время"].apply(parse_time_seconds_global).sum() / peer_shifts
+        avg_calls = peers["Всего"].apply(clean_num_val).sum() / peer_shifts
+        if time < avg_time:
+            priorities.append(f"поднять время на линии до {format_seconds_global(avg_time)} за смену")
+        if clean_num_val(row["Всего"]) / shifts < avg_calls:
+            priorities.append(f"подтянуть темп до {avg_calls:.0f} звонков за смену")
+    if percent_value(row["% успешных по дозвону"]) < peers["% успешных по дозвону"].apply(percent_value).median():
+        priorities.append("послушать начало разговора, отработку возражений и дожим")
+    advice = "\nПриоритет: " + ", ".join(priorities) + "." if priorities else "\nПриоритет: закрепить текущие показатели, проверить качество на выборке звонков."
     await message.answer(
         f"{clean_fio_string(row['ФИО'])} · {source}\n"
         f"Категория {row['Категория']} · место {row['Место']} в ГП\n"
         f"До перехода: {gap}\n"
         f"Конверсия {fmt_pct_comma(percent_value(row['% успешных по дозвону']))} · "
-        f"{hours} продуктивного времени на смену · {fmt_int_space(row['Всего'])} звонков."
+        f"{hours} продуктивного времени на смену · {fmt_int_space(row['Всего'])} звонков.{advice}"
     )
     await state.clear()
 
@@ -2080,6 +2099,185 @@ async def report_cp(message: Message, state: FSMContext):
                          f"{fmt_pct_comma(percent_value(row['% успешных по дозвону']))}.")
     for chunk in split_text("\n".join(lines)):
         await message.answer(chunk)
+    await state.clear()
+
+
+
+def operator_rating_image(ranking, source):
+    rows = ranking[ranking["Группа"].eq("47")].sort_values(["Категория", "Место"])
+    if rows.empty:
+        raise ValueError("В портянке нет операторов 47-й группы.")
+    fig, axis = plt.subplots(figsize=(13, 1.5 + .31 * len(rows)))
+    try:
+        axis.set_axis_off()
+        table = axis.table(
+            cellText=[(name, money(gap) if pd.notna(gap) else "0 ₽", category)
+                      for name, gap, category in rows[["ФИО", "До перехода", "Категория"]].itertuples(index=False, name=None)],
+            colLabels=["Оператор", "До перехода", "Категория"],
+            colWidths=[.75, .14, .11], cellLoc="left", bbox=[0, 0, 1, 1],
+        )
+        table.auto_set_font_size(False)
+        table.set_fontsize(9)
+        for column in range(3):
+            table[0, column].set_facecolor("#c4d7e8")
+            table[0, column].get_text().set_weight("bold")
+        start = 1
+        for category, group in rows.groupby("Категория", sort=False):
+            end = start + len(group) - 1
+            middle = (start + end) // 2
+            for index in range(start, end + 1):
+                cell = table[index, 2]
+                cell.visible_edges = "LR" + ("T" if index == start else "") + ("B" if index == end else "")
+                cell.set_facecolor("#e6f0dc" if category <= 3 else "#f2dcdc")
+                cell.get_text().set_text(str(category) if index == middle else "")
+                cell.get_text().set_ha("center")
+                table[index, 1].get_text().set_ha("right")
+            start = end + 1
+        axis.set_title(f"Рейтинг операторов · 47 группа\n{source}", loc="left", fontweight="bold")
+        buf = io.BytesIO()
+        fig.savefig(buf, format="png", dpi=150, bbox_inches="tight")
+        return buf.getvalue()
+    finally:
+        plt.close(fig)
+
+
+def focus_menu(period):
+    week = period == "Неделя"
+    suffix = "неделя" if week else "месяц"
+    labels = {
+        "slice": "Срез за неделю" if week else "Срез за месяц",
+        "comp": f"Сравнение по ГП {suffix}",
+        "zakhod": f"% захода {suffix}",
+        "collect": "Собрать фокусировку",
+        "staff": "Набор и увольнения",
+    }
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=label, callback_data=f"focus:{'w' if week else 'm'}:{kind}")]
+        for kind, label in labels.items()
+    ])
+
+
+@dp.message(F.text.in_({"Фокусировка", "Результаты за месяц"}))
+async def open_focus(message: Message, state: FSMContext):
+    await state.clear()
+    month = message.text == "Результаты за месяц"
+    await message.answer("Результаты за месяц" if month else "Фокусировка · неделя",
+                         reply_markup=focus_menu("Месяц" if month else "Неделя"))
+
+
+@dp.callback_query(F.data.regexp(r"^focus:[wm]:(slice|comp|zakhod|collect|staff)$"))
+async def choose_focus(call: CallbackQuery, state: FSMContext):
+    await call.answer()
+    await state.clear()
+    _, code, kind = call.data.split(":")
+    period = "Неделя" if code == "w" else "Месяц"
+    if kind == "staff":
+        await state.set_state(ReportFSM.waiting_for_staff_plan)
+        await state.update_data(staff_period=period)
+        await call.message.answer("Введи штат на начало, уволено, ещё план, набор и причину. Например: 42 1 1 10 Перестал выходить на связь")
+        return
+    if kind == "collect":
+        data = focus_data.get(call.message.chat.id, {})
+        sections = [text for key in ("comp", "slice", "zakhod", "staff")
+                    if (item := data.get((period, key))) for _, text in [item]]
+        if not sections:
+            await call.message.answer("Сначала загрузи хотя бы одну выгрузку из этого меню.")
+            return
+        for chunk in split_text(f"Фокусировка · {period}\n\n" + "\n\n".join(sections)):
+            await call.message.answer(chunk)
+        return
+    await state.set_state(ReportFSM.waiting_for_focus_file)
+    await state.update_data(focus_kind=kind, focus_period=period)
+    await call.message.answer(f"{period} · пришли Excel {'по заходам' if kind == 'zakhod' else 'с выгрузкой зарплат'} за нужный период.")
+
+
+def slice_image(frame, period, source):
+    group = select_group(frame, "47").rename(columns={"За период": "ЗП", "Категория 1-4": "Категория"})
+    shifts = group["Смен"].apply(clean_num_val)
+    group = group[shifts.gt(0)].copy()
+    shifts = shifts.loc[group.index]
+    if group.empty:
+        raise ValueError("В файле нет операторов 47-й группы с отработанными сменами.")
+    averages = group_averages(group.assign(Смен=shifts), True)
+    calls = group["Всего"].apply(clean_num_val).sum()
+    wins = group["Успешные"].apply(clean_num_val).sum()
+    missed = group["Недозвон"].apply(clean_num_val).sum()
+    reached = calls - missed - group["Некоректные"].apply(clean_num_val).sum()
+    cr = wins / reached * 100 if reached > 0 else None
+    gp = frame[group_numbers(frame).map(CONFIG["groups"]).eq(CONFIG["groups"]["47"])]
+    gp_calls = gp["Всего"].apply(clean_num_val).sum() - gp["Недозвон"].apply(clean_num_val).sum() - gp["Некоректные"].apply(clean_num_val).sum()
+    gp_cr = gp["Успешные"].apply(clean_num_val).sum() / gp_calls * 100 if gp_calls > 0 else 0
+    shown = group.copy()
+    shown["ФИО"] = shown["ФИО"].map(clean_fio_string)
+    for col in ("Рабочее время", "Время перерывов"):
+        shown[col] = (group[col].apply(parse_time_seconds_global) / shifts).map(format_seconds_global)
+    for col in ("Успешные", "Всего", "ЗП"):
+        if col in shown:
+            shown[col] = group[col].apply(clean_num_val) / shifts
+    columns = ["ФИО", "Рабочее время", "Время перерывов", "% у рабочего места", "% дозвона до человека",
+               "% успешных по дозвону", "Успешные", "Всего", "Категория", "ЗП"]
+    image = render_dataframe_to_image(
+        shown[[col for col in columns if col in shown]], gp_cr, cr,
+        (calls - missed) / calls * 100 if calls else None, averages,
+        f"Группа 47 | {period} · на смену | Операторов: {len(group)} | ГП: {fmt_pct_comma(gp_cr)}",
+    )
+    text = (f"{period} · {source}\nГруппа 47 · конверсия {fmt_pct_comma(cr) if cr is not None else '—'}\n"
+            f"Продуктивное время {averages['Рабочее время']} на смену.\n\n"
+            f"{weekly_focus(group, '47')}\n"
+            "План: поставить индивидуальные цели по успешным, разобрать звонки на параллельках и проверить динамику к концу периода.")
+    return image.getvalue(), text
+
+
+def focus_zakhod(frame, period, source):
+    groups, operators, name_column = generate_zakhod_report_text(frame, "47", focus=True)
+    groups = [group for group in groups if group["eval_calls"] > 0]
+    target = next((item for item in groups if item["group_num"] == "47"), None)
+    if target is None:
+        raise ValueError("В файле нет оценённых звонков 47-й группы.")
+    graph = rating_chart(f"Заходы по группам · {period.lower()}", [
+        (f"{group['group_num']} группа", group["pct"]) for group in groups
+    ], "47 группа", "%")
+    text = [f"{period} · {source}", f"47 группа · {groups.index(target) + 1}-е место из {len(groups)} · "
+            f"{fmt_pct_comma(target['pct'])} ({fmt_int_space(target['zakhod'])} из {fmt_int_space(target['eval_calls'])} оц.)",
+            f"До лидера {max(0, groups[0]['pct'] - target['pct']):.2f} п. п. · до цели 80% {max(0, 80 - target['pct']):.2f} п. п."]
+    priority = operators[operators["op_pct"].lt(80)].head(10)
+    if not priority.empty and name_column:
+        text.append("\nКого подтянуть в первую очередь")
+        for place, (_, row) in enumerate(priority.iterrows(), 1):
+            text.append(f"{place}. {clean_fio_string(row[name_column])} · {fmt_pct_comma(row['op_pct'])} "
+                        f"({fmt_int_space(row['zakhod_num'])} из {fmt_int_space(row['evaluated'])} оц.)")
+    text.append("\nПлан: взять примеры начала звонка у групп с заходом выше 85%, закрепить операторов за наставниками. "
+                "При просадке наставник слушает свежие звонки, даёт конкретную фразу с оффером и мягкой альтернативой "
+                "и перепроверяет следующие звонки в ту же смену.")
+    return graph, "\n".join(text)
+
+
+@dp.message(ReportFSM.waiting_for_focus_file, F.document)
+async def upload_focus(message: Message, state: FSMContext):
+    setup = await state.get_data()
+    period, kind = setup["focus_period"], setup["focus_kind"]
+    source = message.document.file_name or "Excel"
+    try:
+        file = await bot.download(message.document)
+        frame = pd.read_excel(file)
+        if kind != "zakhod":
+            frame = prepare_salary(frame)
+        if kind == "comp":
+            await process_comparative_report(message, frame.copy(), True, focus_period=period, source=source)
+            if period == "Месяц" and salary_period(source) and salary_period(source)[0].endswith("-01"):
+                try:
+                    remember_rating(message.chat.id, frame, source)
+                except ValueError:
+                    pass
+        else:
+            image, text = (focus_zakhod if kind == "zakhod" else slice_image)(frame, period, source)
+            await message.answer_photo(BufferedInputFile(image, filename=f"{kind}.png"))
+            for chunk in split_text(text):
+                await message.answer(chunk)
+            focus_data.setdefault(message.chat.id, {})[(period, kind)] = (source, text)
+    except (ValueError, KeyError, OSError) as exc:
+        await message.answer(f"Ошибка Excel. {exc}\nПришли исправленный файл.")
+        return
     await state.clear()
 
 
