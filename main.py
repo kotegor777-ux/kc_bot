@@ -11,6 +11,8 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from uuid import uuid4
+from zipfile import BadZipFile
+from aiogram.exceptions import TelegramAPIError
 from rating import CONFIG, calculate_rating, counts, growth, money, summary
 from datetime import timedelta, time as datetime_time
 import matplotlib.colors as mcolors
@@ -1876,7 +1878,7 @@ async def upload_rating(message: Message, state: FSMContext):
         file = await bot.download(message.document)
         name = message.document.file_name or "Выгрузка KPI"
         ranking = remember_rating(message.chat.id, prepare_salary(pd.read_excel(file)), name)
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, BadZipFile, TelegramAPIError) as exc:
         await message.answer(f"Ошибка Excel. {exc}")
         return
     await state.clear()
@@ -2063,7 +2065,7 @@ async def report_cp(message: Message, state: FSMContext):
         data = prepare_salary(pd.read_excel(file))
         if not {"ID", "За период"} <= set(data.columns):
             raise ValueError("Нужны столбцы ID и За период.")
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, BadZipFile, TelegramAPIError) as exc:
         await message.answer(f"Ошибка Excel. {exc}")
         return
     goals = (await state.get_data())["cp_goals"]
@@ -2231,12 +2233,15 @@ def slice_image(frame, period, source):
 
 def focus_zakhod(frame, period, source):
     groups, operators, name_column = generate_zakhod_report_text(frame, "47", focus=True)
-    groups = [group for group in groups if group["eval_calls"] > 0]
+    groups = [group for group in groups if group["group_num"].isdecimal() and group["eval_calls"] > 0]
     target = next((item for item in groups if item["group_num"] == "47"), None)
     if target is None:
         raise ValueError("В файле нет оценённых звонков 47-й группы.")
+    chart_groups = groups[:20]
+    if target not in chart_groups:
+        chart_groups = [*chart_groups[:19], target]
     graph = rating_chart(f"Заходы по группам · {period.lower()}", [
-        (f"{group['group_num']} группа", group["pct"]) for group in groups
+        (f"{group['group_num']} группа", group["pct"]) for group in chart_groups
     ], "47 группа", "%")
     text = [f"{period} · {source}", f"47 группа · {groups.index(target) + 1}-е место из {len(groups)} · "
             f"{fmt_pct_comma(target['pct'])} ({fmt_int_space(target['zakhod'])} из {fmt_int_space(target['eval_calls'])} оц.)",
@@ -2258,12 +2263,18 @@ async def upload_focus(message: Message, state: FSMContext):
     setup = await state.get_data()
     period, kind = setup["focus_period"], setup["focus_kind"]
     source = message.document.file_name or "Excel"
+    dates = salary_period(source)
+    if period == "Месяц" and dates and (not dates[0].endswith("-01") or dates[0][:7] != dates[1][:7]):
+        await message.answer("Для месячного отчёта нужен Excel с 1-го числа по дату среза в том же месяце.")
+        return
     try:
         file = await bot.download(message.document)
         frame = pd.read_excel(file)
         if kind != "zakhod":
             frame = prepare_salary(frame)
         if kind == "comp":
+            if select_group(frame, "47").empty:
+                raise ValueError("В выгрузке нет операторов 47-й группы.")
             await process_comparative_report(message, frame.copy(), True, focus_period=period, source=source)
             if period == "Месяц" and salary_period(source) and salary_period(source)[0].endswith("-01"):
                 try:
@@ -2276,7 +2287,7 @@ async def upload_focus(message: Message, state: FSMContext):
             for chunk in split_text(text):
                 await message.answer(chunk)
             focus_data.setdefault(message.chat.id, {})[(period, kind)] = (source, text)
-    except (ValueError, KeyError, OSError) as exc:
+    except (ValueError, KeyError, OSError, BadZipFile, TelegramAPIError) as exc:
         await message.answer(f"Ошибка Excel. {exc}\nПришли исправленный файл.")
         return
     await state.clear()
