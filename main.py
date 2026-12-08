@@ -13,6 +13,7 @@ import matplotlib.pyplot as plt
 from uuid import uuid4
 from zipfile import BadZipFile
 from aiogram.exceptions import TelegramAPIError
+from salary_compare import read_totals, workbook
 from rating import CONFIG, calculate_rating, counts, growth, money, summary
 from datetime import timedelta, time as datetime_time
 import matplotlib.colors as mcolors
@@ -132,13 +133,15 @@ main_kb = ReplyKeyboardMarkup(
         [KeyboardButton(text="Анализ группы"), KeyboardButton(text="Сравнительный по ГП")],
         [KeyboardButton(text="Отчет в группу неделя"), KeyboardButton(text="Сравнительный по ГП неделя")],
         [KeyboardButton(text="Рейтинг 8 кластер"), KeyboardButton(text="Фокусировка")],
-        [KeyboardButton(text="Результаты за месяц")],
+        [KeyboardButton(text="Результаты за месяц"), KeyboardButton(text="Сравнить ЗП 1 и 2.0")],
         [KeyboardButton(text="Загрузить базу тегов"), KeyboardButton(text="⚙️ Редактировать шаблоны")]
     ],
     resize_keyboard=True,
 )
 
 class ReportFSM(StatesGroup):
+    compare_first = State()
+    compare_second = State()
     waiting_for_file = State()
     waiting_for_template_choice = State()
     waiting_for_caption = State()
@@ -288,6 +291,54 @@ async def start_cmd(message: Message, state: FSMContext):
     await state.clear()
     user_sessions.pop(message.from_user.id, None)
     await message.answer("Выберите действие или тип отчета:", reply_markup=main_kb)
+
+@dp.message(F.text == "Сравнить ЗП 1 и 2.0")
+async def start_salary_compare(message: Message, state: FSMContext):
+    await state.clear()
+    await state.set_state(ReportFSM.compare_first)
+    await message.answer("Шаг 1 из 2. Отправьте обычную выгрузку «Зарплаты» в формате .xlsx.")
+
+
+@dp.message(ReportFSM.compare_first, F.document)
+@dp.message(ReportFSM.compare_second, F.document)
+async def upload_salary_compare(message: Message, state: FSMContext):
+    first_step = await state.get_state() == ReportFSM.compare_first.state
+    name = message.document.file_name or ""
+    if not name.lower().endswith(".xlsx"):
+        await message.answer("Нужен файл .xlsx. Отправьте его ещё раз.")
+        return
+    version = re.match(r"Зарплаты\s+(2[.,]0|за период)", name, re.I)
+    if version and first_step == version[1].startswith("2"):
+        await message.answer("Сейчас нужна обычная выгрузка." if first_step else "Сейчас нужна выгрузка 2.0.")
+        return
+    period = salary_period(name)
+    data = await state.get_data()
+    if not first_step:
+        if message.document.file_unique_id == data["compare_id"]:
+            await message.answer("Это тот же файл. Отправьте выгрузку 2.0.")
+            return
+        if data["compare_period"] and period and data["compare_period"] != period:
+            await message.answer("Периоды в названиях файлов различаются. Пришлите 2.0 за тот же период.")
+            return
+    try:
+        stream = await bot.download(message.document)
+        totals = await asyncio.to_thread(read_totals, stream)
+        if first_step:
+            await state.update_data(compare_totals=totals, compare_period=period,
+                                    compare_id=message.document.file_unique_id)
+            await state.set_state(ReportFSM.compare_second)
+            await message.answer("Шаг 2 из 2. Отправьте «Зарплаты 2.0» за тот же период.")
+            return
+        dates = period or data["compare_period"]
+        label = " — ".join(dict.fromkeys(dates)) if dates else "Сравнение выгрузок"
+        report = await asyncio.to_thread(workbook, data["compare_totals"], totals, label)
+    except (ValueError, KeyError, TypeError, BadZipFile, OSError) as exc:
+        await message.answer(f"Не удалось прочитать выгрузку: {html.escape(str(exc))}. Пришлите файл повторно.")
+        return
+    await message.answer_document(BufferedInputFile(report, filename=f"Сравнение ЗП {label}.xlsx"),
+                                  caption="Каждое направление на отдельном листе. Места по ЗП 2.0.")
+    await state.clear()
+
 
 @dp.message(F.text.in_([
     "Срез для группы",
