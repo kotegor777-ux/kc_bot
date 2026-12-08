@@ -157,7 +157,6 @@ class ReportFSM(StatesGroup):
     compare_second = State()
     compare_project = State()
     waiting_for_file = State()
-    waiting_for_template_choice = State()
     waiting_for_caption = State()
     waiting_for_group_number = State()
     waiting_for_staff_numbers = State()
@@ -214,6 +213,12 @@ def prepare_salary(df):
     if "ID" in df and df["ID"].dropna().duplicated().any():
         raise ValueError("В выгрузке повторяются ID операторов")
     return df.copy()
+
+
+def count_human_contacts(df):
+    calls = df["Всего"].map(clean_num_val)
+    contact_rate = df["% дозвона до человека"].map(percent_value)
+    return (calls * contact_rate / 100).round().sum()
 
 
 def group_averages(df, weekly):
@@ -280,15 +285,6 @@ def split_text(text: str, limit: int = 4000):
     if text:
         parts.append(text)
     return parts
-
-def get_templates_keyboard():
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text="Сообщение 1", callback_data="tmpl_select:1"), InlineKeyboardButton(text="Сообщение 2", callback_data="tmpl_select:2")],
-            [InlineKeyboardButton(text="Сообщение 3", callback_data="tmpl_select:3"), InlineKeyboardButton(text="Сообщение 4", callback_data="tmpl_select:4")],
-            [InlineKeyboardButton(text="Сообщение 5", callback_data="tmpl_select:5"), InlineKeyboardButton(text="Сообщение 6 (⭐ Звезды)", callback_data="tmpl_select:6")],
-        ]
-    )
 
 def get_edit_templates_keyboard():
     return InlineKeyboardMarkup(
@@ -1029,8 +1025,8 @@ async def auto_gp(call, state):
             return
         subset = df[df["Группа"].eq(dirs[0])]
         denom = sum(subset[c].apply(clean_num_val).sum()*sign for c,sign in [("Всего",1),("Недозвон",-1),("Некоректные",-1)])
-        if session.get("type") == "Анализ группы":
-            denom = (subset["Всего"].map(clean_num_val) * subset["% дозвона до человека"].map(percent_value) / 100).round().sum()
+        if session.get("type") in ("Анализ группы", "Срез для группы"):
+            denom = count_human_contacts(subset)
         if len(set(group_numbers(subset).dropna())) < 2 or denom <= 0:
             await call.message.answer("Недостаточно данных по направлению. Введите конверсию вручную.")
             return
@@ -1057,24 +1053,7 @@ async def handle_gp_average(message: Message, state: FSMContext):
 
 async def finish_gp(message, state, session, gp_averages):
     session["gp_averages"] = gp_averages
-    report_type = session.get("type", "")
-
-    if report_type == "Срез для группы":
-        await state.set_state(ReportFSM.waiting_for_template_choice)
-        await message.answer("Выберите шаблон сообщения для отправки в группу:", reply_markup=get_templates_keyboard())
-    else:
-        await process_report(message, state, session, selected_template="1")
-
-@dp.callback_query(ReportFSM.waiting_for_template_choice, F.data.startswith("tmpl_select:"))
-async def callback_select_template(call: CallbackQuery, state: FSMContext):
-    tmpl_num = call.data.split(":")[1]
-    session = user_sessions.get(call.from_user.id, {})
-    await call.answer()
-    try:
-        await call.message.delete()
-    except Exception:
-        pass
-    await process_report(call.message, state, session, selected_template=tmpl_num)
+    await process_report(message, state, session)
 
 def parse_time_seconds_global(val):
     if pd.isnull(val):
@@ -1112,7 +1091,7 @@ def format_seconds_global(seconds):
         m, h = 0, h + 1
     return f"{h:02d}:{m:02d}:{s:02d}"
 
-async def process_report(message: Message, state: FSMContext, session: dict, selected_template: str = "1"):
+async def process_report(message: Message, state: FSMContext, session: dict):
     df_all = prepare_salary(session["df"])
     target_groups = session.get("target_groups", ["47"])
     gp_averages = session.get("gp_averages", [0.0])
@@ -1130,9 +1109,6 @@ async def process_report(message: Message, state: FSMContext, session: dict, sel
         elif "последнее" in c_low:
             rename_dict[col] = "Последнее действие"
     df_all.rename(columns=rename_dict, inplace=True)
-
-    templates = load_templates()
-    template_body = templates.get(selected_template, DEFAULT_TEMPLATES.get(selected_template, ""))
 
     for idx, target_group in enumerate(target_groups):
         gp_avg_val = gp_averages[idx] if idx < len(gp_averages) else gp_averages[-1]
@@ -1174,6 +1150,13 @@ async def process_report(message: Message, state: FSMContext, session: dict, sel
             real_avg_dozvon = ((sum_vsego - sum_nedozvon) / sum_vsego * 100) if sum_vsego > 0 else None
         except Exception:
             real_avg_dozvon = None
+
+        if report_type == "Срез для группы":
+            sum_vsego = df_target_full["Всего"].map(clean_num_val).sum()
+            sum_usp = df_target_full["Успешные"].map(clean_num_val).sum()
+            contacts = count_human_contacts(df_target_full)
+            real_avg_usp = 100 * sum_usp / contacts if contacts > 0 else None
+            real_avg_dozvon = 100 * contacts / sum_vsego if sum_vsego > 0 else None
 
         is_weekly_group = (report_type == "Отчет в группу неделя")
         averages = group_averages(df_target_full, is_weekly_group)
@@ -1237,16 +1220,18 @@ async def process_report(message: Message, state: FSMContext, session: dict, sel
             )
             continue
 
-        group_post_text = build_group_message_text(template_body, df_target_full, selected_template, gp_avg_text)
-
-        post_key = uuid4().hex
-        cached_group_posts[post_key] = {"img": image_data, "text": group_post_text, "group": target_group, "owner": message.chat.id}
-
-        send_markup = InlineKeyboardMarkup(
-            inline_keyboard=[[InlineKeyboardButton(text="📤 Отправить в группу", callback_data=f"send_group:{post_key}")], [InlineKeyboardButton(text="✏️ Изменить текст", callback_data=f"edit_caption:{post_key}")]]
-        )
-
         if report_type == "Срез для группы":
+            group_post_text = build_group_message_text(
+                target_group, sum_vsego, sum_usp, real_avg_usp, gp_avg_val, averages["Рабочее время"]
+            )
+            post_key = uuid4().hex
+            cached_group_posts[post_key] = {
+                "img": image_data, "text": group_post_text, "group": target_group, "owner": message.chat.id,
+            }
+            send_markup = InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="📤 Отправить в группу", callback_data=f"send_group:{post_key}")],
+                [InlineKeyboardButton(text="✏️ Изменить текст", callback_data=f"edit_caption:{post_key}")],
+            ])
             await message.answer_photo(
                 photo=BufferedInputFile(image_data, filename="group_slice.png"),
                 caption=group_post_text,
@@ -1265,59 +1250,31 @@ async def process_report(message: Message, state: FSMContext, session: dict, sel
 
     await state.clear()
 
-def build_group_message_text(template_body: str, df: pd.DataFrame, tmpl_num: str, gp_avg_text: str) -> str:
-    tags_dict = get_tags_map()
-    base_text = f"{template_body}\n\nКонва по ГП: <b>{gp_avg_text}%</b>"
+def build_group_message_text(group, calls, successful, conversion, gp_average, work_time):
+    def percent(value):
+        return f"{value:.2f}".replace(".", ",")
 
-    if tmpl_num == "5":
-        return base_text
-
-    if tmpl_num == "6":
-        df_valid = df.copy()
-        df_valid = df_valid[~df_valid["ФИО"].astype(str).str.upper().str.contains("СРЕДНЕЕ|ИТОГО")]
-        df_valid["Усп_число"] = pd.to_numeric(df_valid["Успешные"], errors="coerce").fillna(0)
-        df_valid = df_valid.sort_values(by="Усп_число", ascending=False)
-
-        top_lines = []
-        medals = ["⭐", "🌟", "✨"]
-        for i, (_, row) in enumerate(df_valid.head(5).iterrows()):
-            usp_val = int(row["Усп_число"])
-            if usp_val <= 0:
-                continue
-            icon = medals[i] if i < len(medals) else "🔸"
-            tag = get_tag_for_fio(row.get("ФИО", ""), tags_dict)
-            top_lines.append(f"{icon} {tag} — <b>{usp_val}</b>")
-
-        stars_block = "\n".join(top_lines) if top_lines else "Пока нет успешных"
-        return f"🏆 <b>{template_body}</b>\n\nКонва по ГП: <b>{gp_avg_text}%</b>\n\n<b>Лидеры смены:</b>\n{stars_block}"
-
-    all_tags = []
-    for _, row in df.iterrows():
-        fio_raw = str(row.get("ФИО", "")).strip()
-        if not fio_raw or fio_raw.upper() in ["СРЕДНЕЕ", "ИТОГО", "NAN"]:
-            continue
-        tag = get_tag_for_fio(fio_raw, tags_dict)
-        if tag and tag not in all_tags:
-            all_tags.append(tag)
-
-    header_prefix = "\n\n👥 "
-    max_caption_len = 1010
-    allowed_for_tags = max_caption_len - len(base_text) - len(header_prefix)
-
-    fitted_tags = []
-    curr_len = 0
-    for t in all_tags:
-        if curr_len + len(t) + 1 <= allowed_for_tags:
-            fitted_tags.append(t)
-            curr_len += len(t) + 1
+    lines = [
+        f"📊 <b>Срез · группа {group}</b>",
+        f"Обработали <b>{fmt_int_space(calls)}</b> заявок, успешных — <b>{fmt_int_space(successful)}</b>.",
+        f"Среднее рабочее время на оператора — <b>{work_time}</b>.",
+    ]
+    benchmark = f"По ГП — <b>{percent(gp_average)}%</b>."
+    if conversion is None:
+        lines.extend([f"Конверсия по дозвону — нет данных. {benchmark}",
+                      "Фокус на смену — проверить данные по дозвонам и продолжить обработку заявок."])
+    else:
+        difference = round(conversion, 2) - round(gp_average, 2)
+        lines.append(f"Конверсия по дозвону — <b>{percent(conversion)}%</b>. {benchmark}")
+        if difference < 0:
+            lines.append(f"До уровня ГП — <b>{percent(abs(difference))} п. п.</b>")
+            lines.append("Фокус на смену — разобрать с наставником дозвоны без успеха и отработать частое возражение.")
         else:
-            break
+            if difference > 0:
+                lines.append(f"Выше уровня ГП на <b>{percent(difference)} п. п.</b>")
+            lines.append("Фокус на смену — удерживаем конверсию и темп обработки до конца смены.")
+    return "\n".join(lines)
 
-    if fitted_tags:
-        tags_str = " ".join(fitted_tags)
-        return f"{base_text}{header_prefix}{tags_str}"
-
-    return base_text
 
 @dp.callback_query(F.data.startswith("edit_caption:"))
 async def edit_caption(call, state):
