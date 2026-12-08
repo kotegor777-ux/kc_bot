@@ -1132,7 +1132,7 @@ async def process_report(message: Message, state: FSMContext, session: dict):
     if report_type == "Срез для админки":
         now = datetime.now(ZoneInfo("Europe/Moscow"))
         period = salary_period(session.get("salary_source"))
-        if period is None or period[-1] == now.date().isoformat():
+        if now.time() < datetime_time(16, 0) and (period is None or period[-1] == now.date().isoformat()):
             admin_check_time = now
 
 
