@@ -66,6 +66,10 @@ class AdminPrivateOnlyMiddleware(BaseMiddleware):
                 await event.answer("⛔ У вас нет доступа к этому боту.", show_alert=True)
             return
 
+        if isinstance(event, Message) and event.text in MENU_ACTIONS and data.get("raw_state"):
+            await data["state"].clear()
+            data["raw_state"] = None
+
         return await handler(event, data)
 
 dp.message.outer_middleware(AdminPrivateOnlyMiddleware())
@@ -126,18 +130,27 @@ def save_templates(templates):
     with open(TEMPLATES_FILE, "w", encoding="utf-8") as f:
         json.dump(templates, f, ensure_ascii=False, indent=2)
 
-main_kb = ReplyKeyboardMarkup(
-    keyboard=[
-        [KeyboardButton(text="Срез для группы"), KeyboardButton(text="Срез для админки")],
-        [KeyboardButton(text="Заход %"), KeyboardButton(text="Срез для наставников")],
-        [KeyboardButton(text="Анализ группы"), KeyboardButton(text="Сравнительный по ГП")],
-        [KeyboardButton(text="Отчет в группу неделя"), KeyboardButton(text="Сравнительный по ГП неделя")],
-        [KeyboardButton(text="Рейтинг 8 кластер"), KeyboardButton(text="Фокусировка")],
-        [KeyboardButton(text="Результаты за месяц"), KeyboardButton(text="Сравнить ЗП 1 и 2.0")],
-        [KeyboardButton(text="Загрузить базу тегов"), KeyboardButton(text="⚙️ Редактировать шаблоны")]
+MENU_SECTIONS = {
+    "📊 Срезы и отчёты": [
+        ["Срез для группы", "Срез для админки"], ["Срез для наставников", "Заход %"],
+        ["Отчет в группу неделя", "Результаты за месяц"],
     ],
-    resize_keyboard=True,
-)
+    "👥 Операторы и рейтинг": [["Анализ операторов", "Рейтинг 8 кластер"], ["Фокусировка"]],
+    "📈 Сравнения": [["Сравнительный по ГП", "Сравнительный по ГП неделя"], ["Сравнить ЗП 1 и 2.0"]],
+    "⚙️ Настройки": [["Загрузить базу тегов", "⚙️ Редактировать шаблоны"]],
+}
+BACK_TO_MENU = "⬅️ Главное меню"
+MENU_ACTIONS = {label for rows in MENU_SECTIONS.values() for row in rows for label in row}
+
+
+def menu_keyboard(rows):
+    return ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text=label) for label in row] for row in rows],
+                               resize_keyboard=True)
+
+
+sections = list(MENU_SECTIONS)
+main_kb = menu_keyboard([sections[:2], sections[2:]])
+
 
 class ReportFSM(StatesGroup):
     compare_first = State()
@@ -286,6 +299,14 @@ def get_edit_templates_keyboard():
         ]
     )
 
+@dp.message(F.text.in_(set(MENU_SECTIONS)))
+async def open_menu_section(message: Message, state: FSMContext):
+    await state.clear()
+    rows = MENU_SECTIONS[message.text] + [[BACK_TO_MENU]]
+    await message.answer(message.text, reply_markup=menu_keyboard(rows))
+
+
+@dp.message(F.text == BACK_TO_MENU)
 @dp.message(CommandStart())
 @dp.message(Command("cancel"))
 async def start_cmd(message: Message, state: FSMContext):
@@ -375,10 +396,10 @@ async def select_salary_project(call: CallbackQuery, state: FSMContext):
     "Сравнительный по ГП",
     "Отчет в группу неделя",
     "Сравнительный по ГП неделя",
-    "Анализ группы"
+    "Анализ группы", "Анализ операторов"
 ]))
 async def choose_report_type(message: Message, state: FSMContext):
-    user_sessions[message.from_user.id] = {"type": message.text}
+    user_sessions[message.from_user.id] = {"type": "Анализ группы" if message.text == "Анализ операторов" else message.text}
     await state.clear()
     await state.set_state(ReportFSM.waiting_for_file)
     key = (message.from_user.id, "неделя" in message.text)
@@ -1008,6 +1029,8 @@ async def auto_gp(call, state):
             return
         subset = df[df["Группа"].eq(dirs[0])]
         denom = sum(subset[c].apply(clean_num_val).sum()*sign for c,sign in [("Всего",1),("Недозвон",-1),("Некоректные",-1)])
+        if session.get("type") == "Анализ группы":
+            denom = (subset["Всего"].map(clean_num_val) * subset["% дозвона до человека"].map(percent_value) / 100).round().sum()
         if len(set(group_numbers(subset).dropna())) < 2 or denom <= 0:
             await call.message.answer("Недостаточно данных по направлению. Введите конверсию вручную.")
             return
@@ -1367,74 +1390,69 @@ async def callback_send_to_group(call: CallbackQuery):
     except Exception:
         pass
 
+def operator_benchmarks(peers):
+    shifts = peers["Смен"].map(clean_num_val)
+    active = peers.loc[shifts.gt(0)]
+    benchmarks = {}
+    for column in ("Рабочее время", "Всего"):
+        valid = active[column].notna()
+        values = active.loc[valid, column]
+        total_shifts = shifts.loc[values.index].sum()
+        parse = parse_time_seconds_global if column == "Рабочее время" else clean_num_val
+        benchmarks[column] = values.map(parse).sum() / total_shifts if total_shifts else 0
+    return benchmarks
+
+
+def operator_card(row, benchmarks, conversion_goal):
+    def number(column):
+        return clean_num_val(row.get(column), float("nan"))
+
+    def display(value, digits=0):
+        if pd.isna(value):
+            return "—"
+        return f"{value:,.{digits}f}".replace(",", " ").replace(".", ",")
+
+    shifts, calls, success = (number(col) for col in ("Смен", "Всего", "Успешные"))
+    income = number("За период") if "За период" in row else number("ЗП")
+    work = row.get("Рабочее время")
+    seconds = parse_time_seconds_global(work) if pd.notna(work) else float("nan")
+    hours = format_seconds_global(seconds) if pd.notna(seconds) else "—"
+    conv = percent_value(row.get("% успешных по дозвону"))
+    if calls == 0 or number("% дозвона до человека") == 0:
+        conv = float("nan")
+    pct = display(conv, 2) + "%" if pd.notna(conv) else "—"
+    if not shifts > 0:
+        focus = "Проверить учёт смен: нет отработанных смен для сравнения."
+    elif calls == 0:
+        focus = "Проверить доступ к заявкам: за период ни одной обработки."
+    elif pd.notna(conv) and conv < conversion_goal:
+        focus = (f"Подтянуть конверсию до {display(conversion_goal, 2)}%. "
+                 "Разобрать с наставником дозвоны без успеха и отработать частое возражение.")
+    elif seconds / shifts < benchmarks["Рабочее время"]:
+        focus = (f"Подтянуть рабочее время: сейчас {format_seconds_global(seconds / shifts)} за смену, "
+                 f"ориентир группы {format_seconds_global(benchmarks['Рабочее время'])}.")
+    elif calls / shifts < benchmarks["Всего"]:
+        focus = (f"Подтянуть обработку: сейчас {display(calls / shifts)} заявок за смену, "
+                 f"ориентир группы {display(benchmarks['Всего'])}.")
+    elif pd.isna(conv) or pd.isna(seconds) or pd.isna(calls):
+        focus = "Проверить данные по времени, заявкам и дозвонам для оценки."
+    else:
+        focus = "Удерживать текущую конверсию и объём обработки."
+    name = html.escape(clean_fio_string(row["ФИО"]))
+    return (f"<b>{name}</b> · смен: {display(shifts)}\n"
+            f"Рабочее время: {hours} · ЗП: {display(income, 2)} ₽\n"
+            f"Заявок: {display(calls)} · успешных: {display(success)} · конверсия по дозвону: {pct}\n"
+            f"→ {focus}")
+
+
 def generate_analysis_text(df, gp_avg, target_group):
     if df.empty:
-        return f"Нет данных по {target_group} группе."
+        return f"Нет данных по группе {target_group}."
+    benchmarks = operator_benchmarks(df)
+    cards = [operator_card(row, benchmarks, gp_avg) for _, row in df.sort_values("ФИО").iterrows()]
+    header = f"<b>Анализ операторов · группа {target_group}</b>\nОриентир по конверсии ГП: {gp_avg:.2f}%"
+    return "\n\n".join([header.replace(".", ","), *cards])
 
-    def clean_pct(val):
-        if pd.isnull(val):
-            return float("nan")
-        v = str(val).replace("%", "").replace(",", ".").replace(" ", "")
-        try:
-            res = float(v)
-            return percent_value(val)
-        except Exception:
-            return 0.0
-
-    def clean_num(val):
-        if pd.isnull(val):
-            return 0
-        v = str(val).replace(",", ".").replace(" ", "")
-        try:
-            return float(v)
-        except Exception:
-            return 0
-
-    col_smen = next((c for c in df.columns if "смен" in str(c).lower()), None)
-    col_vsego = next((c for c in df.columns if "всего" in str(c).lower()), None)
-    col_rab = next((c for c in df.columns if "у рабочего места" in str(c).lower()), None)
-    col_dozvon = next((c for c in df.columns if "дозвона" in str(c).lower()), None)
-    col_cr = next((c for c in df.columns if "успешных по" in str(c).lower()), None)
-
-    report_lines = [f"📊 <b>Анализ операторов группы {target_group}</b>\n"]
-
-    for _, row in df.iterrows():
-        fio = str(row.get("ФИО", "Неизвестно")).split("(")[0].strip()
-        if fio.upper() in ["СРЕДНЕЕ", "ИТОГО"] or fio == "nan":
-            continue
-
-        smen = clean_num(row[col_smen]) if col_smen else 1
-        if smen <= 0:
-            smen = 1
-        vsego = clean_num(row[col_vsego]) if col_vsego else 0
-        intens = vsego / smen
-
-        rab_mesto = clean_pct(row[col_rab]) if col_rab else 0
-        dozvon = clean_pct(row[col_dozvon]) if col_dozvon else 0
-        cr = clean_pct(row[col_cr]) if col_cr else 0
-
-        issues = []
-        if intens < 150:
-            issues.append(f"• Интенсивность: <b>{intens:.0f}</b> зв/смена (норма 150+). <i>Низкий темп прозвона.</i>")
-        if pd.notna(rab_mesto) and rab_mesto < 70:
-            issues.append(f"• На рабочем месте: <b>{rab_mesto:.1f}%</b> (норма 70%+). <i>Потери времени и перерывы.</i>")
-        if dozvon > 0:
-            if dozvon > 90:
-                issues.append(f"• Дозвон: <b>{dozvon:.1f}%</b> (норма до 90%). <i>Аномальный показатель — проверить звонки.</i>")
-            elif dozvon < 86:
-                issues.append(f"• Дозвон: <b>{dozvon:.1f}%</b> (норма от 86%). <i>Проверить причины низкого дозвона.</i>")
-        if vsego > 0 and pd.notna(cr) and cr < gp_avg:
-            issues.append(f"• Конверсия: <b>{cr:.2f}%</b> (цель {gp_avg:.2f}%). <i>Подтянуть дожим и отработку возражений.</i>")
-
-        if issues:
-            report_lines.append(f"👤 <b>{fio}</b>")
-            report_lines.extend(issues)
-            report_lines.append("")
-
-    if len(report_lines) == 1:
-        return report_lines[0] + "\n✅ У всех операторов группы показатели в норме!"
-
-    return "\n".join(report_lines).strip()
 
 def generate_admin_text(df_all, shtat, smena, gp_avg, real_avg_usp=None, real_avg_dozvon=None, target_group="47"):
     df = select_group(df_all, target_group)
@@ -1883,7 +1901,7 @@ def salary_period(name):
 
 def remember_rating(user, frame, name):
     ranking = calculate_rating(frame)
-    metrics = ["ID", "Смен", "Рабочее время", "Всего", "% успешных по дозвону", "За период"]
+    metrics = ["ID", "Смен", "Рабочее время", "Всего", "Успешные", "% дозвона до человека", "% успешных по дозвону", "За период"]
     ranking = ranking.merge(frame[metrics], on="ID", validate="one_to_one")
     if ranking.empty:
         raise ValueError("В Excel нет строк, подходящих для расчёта рейтинга.")
@@ -2108,30 +2126,14 @@ async def show_operator(message: Message, state: FSMContext):
         await message.answer(f"Уточни ID оператора.\n{names}" if names else "Оператор не найден. Проверь фамилию или ID.")
         return
     row = rows.iloc[0]
-    shifts = clean_num_val(row["Смен"])
-    hours = format_seconds_global(parse_time_seconds_global(row["Рабочее время"]) / shifts) if shifts > 0 else "—"
-    gap = money(row["До перехода"]) if pd.notna(row["До перехода"]) else "верхняя категория"
     peers = ranking[ranking["Группа"].eq("47")]
-    peer_shifts = peers["Смен"].apply(clean_num_val).sum()
-    priorities = []
-    if shifts > 0 and peer_shifts > 0:
-        time = parse_time_seconds_global(row["Рабочее время"]) / shifts
-        avg_time = peers["Рабочее время"].apply(parse_time_seconds_global).sum() / peer_shifts
-        avg_calls = peers["Всего"].apply(clean_num_val).sum() / peer_shifts
-        if time < avg_time:
-            priorities.append(f"поднять время на линии до {format_seconds_global(avg_time)} за смену")
-        if clean_num_val(row["Всего"]) / shifts < avg_calls:
-            priorities.append(f"подтянуть темп до {avg_calls:.0f} звонков за смену")
-    if percent_value(row["% успешных по дозвону"]) < peers["% успешных по дозвону"].apply(percent_value).median():
-        priorities.append("послушать начало разговора, отработку возражений и дожим")
-    advice = "\nПриоритет: " + ", ".join(priorities) + "." if priorities else "\nПриоритет: закрепить текущие показатели, проверить качество на выборке звонков."
-    await message.answer(
-        f"{clean_fio_string(row['ФИО'])} · {source}\n"
-        f"Категория {row['Категория']} · место {row['Место']} в ГП\n"
-        f"До перехода: {gap}\n"
-        f"Конверсия {fmt_pct_comma(percent_value(row['% успешных по дозвону']))} · "
-        f"{hours} продуктивного времени на смену · {fmt_int_space(row['Всего'])} звонков.{advice}"
-    )
+    direction = ranking[ranking["ГП"].eq(row["ГП"])]
+    hits = (direction["Всего"].map(clean_num_val) * direction["% дозвона до человека"].map(percent_value) / 100).round().sum()
+    goal = direction["Успешные"].map(clean_num_val).sum() * 100 / hits if hits else float("nan")
+    card = operator_card(row, operator_benchmarks(peers), goal)
+    gap = money(row["До перехода"]) if pd.notna(row["До перехода"]) else "верхняя категория"
+    await message.answer(f"{card}\nКатегория {row['Категория']} · место {row['Место']} в ГП · до перехода: {gap}"
+                         f"\n{html.escape(str(source))}", parse_mode="HTML")
     await state.clear()
 
 
