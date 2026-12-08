@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Моя смена</title>
+  <link rel="stylesheet" href="popup.css">
+  <script src="popup.js" defer></script>
+</head>
+<body>
+  <h1>Моя смена</h1>
+  <form id="connect" hidden>
+    <label>Адрес сервиса <input id="server" type="url" required placeholder="https://…" autocomplete="off"></label>
+    <label>Код подключения <input id="code" required autocomplete="off" spellcheck="false"></label>
+    <button>Подключиться</button>
+  </form>
+  <section id="shift" hidden>
+    <p id="operator"></p>
+    <p id="status"></p>
+    <button data-action="start" hidden>Выйти в смену</button>
+    <button data-action="break" hidden>Взять перерыв</button>
+    <button data-action="return" hidden>Вернуться с перерыва</button>
+    <button data-action="finish" hidden>Закрыть смену</button>
+    <button id="retry" hidden>Повторить отправку</button>
+    <button id="refresh" hidden>Проверить связь</button>
+  </section>
+  <p id="notice" role="status" aria-live="polite"></p>
+</body>
+</html>

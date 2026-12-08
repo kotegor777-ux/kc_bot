@@ -5,6 +5,9 @@ import html
 import json
 import math
 import asyncio
+from contextlib import suppress
+from aiohttp import web
+from shift_api import ShiftService
 from typing import Callable, Dict, Any, Awaitable
 import pandas as pd
 import matplotlib
@@ -295,6 +298,22 @@ def get_edit_templates_keyboard():
             [InlineKeyboardButton(text="✏️ Сообщение 5", callback_data="tmpl_edit:5"), InlineKeyboardButton(text="✏️ Сообщение 6", callback_data="tmpl_edit:6")],
         ]
     )
+
+shift_service = None
+
+
+@dp.message(Command("shift_code"))
+async def issue_shift_code(message: Message):
+    if shift_service is None:
+        await message.answer("Сервис отметок смены пока не подключён на сервере.")
+        return
+    args = message.text.split(maxsplit=2)
+    if len(args) != 3 or not re.fullmatch(r"[0-9]{1,3}", args[1]) or not 1 <= len(args[2].strip()) <= 100:
+        await message.answer("Напиши /shift_code, номер группы и имя оператора. Например /shift_code 47 Анна Шашина")
+        return
+    code = shift_service.issue_code(message.from_user.id, args[2].strip(), args[1])
+    await message.answer(f"Код подключения действует 24 часа. Передай его оператору лично.\n{code}")
+
 
 @dp.message(F.text.in_(set(MENU_SECTIONS)))
 async def open_menu_section(message: Message, state: FSMContext):
@@ -2409,7 +2428,28 @@ async def explain_report_upload(message: Message):
 
 
 async def main():
-    await dp.start_polling(bot)
+    global shift_service
+    port = os.environ.get("SHIFT_HTTP_PORT")
+    if not port:
+        await dp.start_polling(bot)
+        return
+
+    shift_service = ShiftService(os.environ.get("SHIFT_DB_PATH", "shift_data/shifts.sqlite3"), bot.send_message)
+    runner = web.AppRunner(shift_service.application(), access_log=None)
+    await runner.setup()
+    try:
+        host = os.environ.get("SHIFT_HTTP_HOST", "127.0.0.1")
+        await web.TCPSite(runner, host, int(port)).start()
+        delivery = asyncio.create_task(shift_service.deliver())
+        try:
+            await dp.start_polling(bot, close_bot_session=False)
+        finally:
+            delivery.cancel()
+            with suppress(asyncio.CancelledError):
+                await delivery
+    finally:
+        await runner.cleanup()
+        await bot.session.close()
 
 if __name__ == "__main__":
     asyncio.run(main())
