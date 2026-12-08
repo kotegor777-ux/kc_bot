@@ -1403,7 +1403,7 @@ def operator_benchmarks(peers):
     return benchmarks
 
 
-def operator_card(row, benchmarks, conversion_goal):
+def operator_card(row, benchmarks, conversion_goal, *, include_focus=True):
     def number(column):
         return clean_num_val(row.get(column), float("nan"))
 
@@ -1421,6 +1421,12 @@ def operator_card(row, benchmarks, conversion_goal):
     if calls == 0 or number("% дозвона до человека") == 0:
         conv = float("nan")
     pct = display(conv, 2) + "%" if pd.notna(conv) else "—"
+    name = html.escape(clean_fio_string(row["ФИО"]))
+    metrics = (f"<b>{name}</b> · смен: {display(shifts)}\n"
+               f"Рабочее время: {hours} · ЗП: {display(income, 2)} ₽\n"
+               f"Заявок: {display(calls)} · успешных: {display(success)} · конверсия по дозвону: {pct}")
+    if not include_focus:
+        return metrics
     if not shifts > 0:
         focus = "Проверить учёт смен: нет отработанных смен для сравнения."
     elif calls == 0:
@@ -1430,19 +1436,15 @@ def operator_card(row, benchmarks, conversion_goal):
                  "Разобрать с наставником дозвоны без успеха и отработать частое возражение.")
     elif seconds / shifts < benchmarks["Рабочее время"]:
         focus = (f"Подтянуть рабочее время: сейчас {format_seconds_global(seconds / shifts)} за смену, "
-                 f"ориентир группы {format_seconds_global(benchmarks['Рабочее время'])}.")
+                 f"ориентир {format_seconds_global(benchmarks['Рабочее время'])}.")
     elif calls / shifts < benchmarks["Всего"]:
         focus = (f"Подтянуть обработку: сейчас {display(calls / shifts)} заявок за смену, "
-                 f"ориентир группы {display(benchmarks['Всего'])}.")
+                 f"ориентир {display(benchmarks['Всего'])}.")
     elif pd.isna(conv) or pd.isna(seconds) or pd.isna(calls):
         focus = "Проверить данные по времени, заявкам и дозвонам для оценки."
     else:
         focus = "Удерживать текущую конверсию и объём обработки."
-    name = html.escape(clean_fio_string(row["ФИО"]))
-    return (f"<b>{name}</b> · смен: {display(shifts)}\n"
-            f"Рабочее время: {hours} · ЗП: {display(income, 2)} ₽\n"
-            f"Заявок: {display(calls)} · успешных: {display(success)} · конверсия по дозвону: {pct}\n"
-            f"→ {focus}")
+    return f"{metrics}\n→ {focus}"
 
 
 def generate_analysis_text(df, gp_avg, target_group):
@@ -1991,7 +1993,10 @@ async def upload_rating(message: Message, state: FSMContext):
     except (ValueError, OSError, BadZipFile, TelegramAPIError) as exc:
         await message.answer(f"Ошибка Excel. {exc}")
         return
-    await send_rating_summary(message, ranking, name)
+    if (await state.get_data()).get("rating_view") == "operators":
+        await send_operator_rating(message, ranking, name, "47")
+    else:
+        await send_rating_summary(message, ranking, name)
     await state.clear()
 
 
@@ -2052,7 +2057,11 @@ async def show_kpi(call: CallbackQuery, state: FSMContext):
     latest = dated[-1] if dated else next(reversed(snapshots), None)
     if latest is None:
         await state.set_state(ReportFSM.waiting_for_rating_file)
-        await call.message.answer("Пришли месячный Excel. Бот сразу покажет сводку и диаграмму.")
+        await state.update_data(rating_view=action)
+        if action == "operators":
+            await call.message.answer("Пришли месячный Excel. Бот покажет операторов по категориям.")
+        else:
+            await call.message.answer("Пришли месячный Excel. Бот сразу покажет сводку и диаграмму.")
         return
     name, ranking = snapshots[latest]
     group = "47"
@@ -2084,7 +2093,7 @@ async def show_kpi(call: CallbackQuery, state: FSMContext):
         report += f"\nУлучшили категорию: {(moves['Категория_после'] < moves['Категория_до']).sum()}"
         report += f"\nСнизили категорию: {(moves['Категория_после'] > moves['Категория_до']).sum()}"
     elif action == "operators":
-        await call.message.answer_photo(BufferedInputFile(operator_rating_image(ranking, name), filename="rating.png"))
+        await send_operator_rating(call.message, ranking, name, group)
         return
     elif action == "charts":
         groups = ("17", "31", "47", "29")
@@ -2202,42 +2211,40 @@ async def report_cp(message: Message, state: FSMContext):
 
 
 
-def operator_rating_image(ranking, source):
-    rows = ranking[ranking["Группа"].eq("47")].sort_values(["Категория", "Место"])
+async def send_operator_rating(message, ranking, source, group):
+    rows = ranking.loc[ranking["Группа"].eq(group)].sort_values(["Категория", "Место"])
     if rows.empty:
-        raise ValueError("В портянке нет операторов 47-й группы.")
-    fig, axis = plt.subplots(figsize=(13, 1.5 + .31 * len(rows)))
-    try:
-        axis.set_axis_off()
-        table = axis.table(
-            cellText=[(name, money(gap) if pd.notna(gap) else "0 ₽", category)
-                      for name, gap, category in rows[["ФИО", "До перехода", "Категория"]].itertuples(index=False, name=None)],
-            colLabels=["Оператор", "До перехода", "Категория"],
-            colWidths=[.75, .14, .11], cellLoc="left", bbox=[0, 0, 1, 1],
-        )
-        table.auto_set_font_size(False)
-        table.set_fontsize(9)
-        for column in range(3):
-            table[0, column].set_facecolor("#c4d7e8")
-            table[0, column].get_text().set_weight("bold")
-        start = 1
-        for category, group in rows.groupby("Категория", sort=False):
-            end = start + len(group) - 1
-            middle = (start + end) // 2
-            for index in range(start, end + 1):
-                cell = table[index, 2]
-                cell.visible_edges = "LR" + ("T" if index == start else "") + ("B" if index == end else "")
-                cell.set_facecolor("#e6f0dc" if category <= 3 else "#f2dcdc")
-                cell.get_text().set_text(str(category) if index == middle else "")
-                cell.get_text().set_ha("center")
-                table[index, 1].get_text().set_ha("right")
-            start = end + 1
-        axis.set_title(f"Рейтинг операторов · 47 группа\n{source}", loc="left", fontweight="bold")
-        buf = io.BytesIO()
-        fig.savefig(buf, format="png", dpi=150, bbox_inches="tight")
-        return buf.getvalue()
-    finally:
-        plt.close(fig)
+        await message.answer(f"В выгрузке нет операторов группы {group}.")
+        return
+
+    await message.answer(
+        f"<b>Рейтинг операторов · группа {group}</b>\n{html.escape(str(source))}\n\n"
+        "Сумма до перехода рассчитана по доходу УСП. "
+        "Ориентиры для фокуса взяты из категории на ступень выше по тому же ГП.",
+        parse_mode="HTML",
+    )
+    cohorts = {}
+    for category, operators in rows.groupby("Категория", sort=False):
+        cards = [f"<b>{category} категория · {len(operators)} чел.</b>"]
+        for _, row in operators.iterrows():
+            if category == 1:
+                cards.append(operator_card(row, {}, float("nan"), include_focus=False))
+                continue
+
+            key = row["ГП"], category - 1
+            if key not in cohorts:
+                peers = ranking.loc[ranking["ГП"].eq(key[0]) & ranking["Категория"].eq(key[1])]
+                contacts = count_human_contacts(peers)
+                goal = peers["Успешные"].map(clean_num_val).sum() * 100 / contacts if contacts else float("nan")
+                cohorts[key] = operator_benchmarks(peers), goal
+
+            gap = f"{row['До перехода']:,.2f}".replace(",", " ").replace(".", ",")
+            card = operator_card(row, *cohorts[key])
+            metrics, focus = card.rsplit("\n", 1)
+            cards.append(f"{metrics}\nДо {category - 1}-й категории — <b>{gap} ₽</b>.\n{focus}")
+
+        for chunk in split_text("\n\n".join(cards)):
+            await message.answer(chunk, parse_mode="HTML")
 
 
 def focus_menu(period):
