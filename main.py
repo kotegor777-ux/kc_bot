@@ -15,7 +15,8 @@ from zipfile import BadZipFile
 from aiogram.exceptions import TelegramAPIError
 from salary_compare import comparison_png, read_totals, workbook
 from rating import CONFIG, calculate_rating, counts, growth, money, summary
-from datetime import timedelta, time as datetime_time
+from datetime import datetime, timedelta, time as datetime_time
+from zoneinfo import ZoneInfo
 import matplotlib.colors as mcolors
 from aiogram import Bot, Dispatcher, F, BaseMiddleware
 from aiogram.types import (
@@ -937,10 +938,10 @@ async def handle_file(message: Message, state: FSMContext):
 
     session = user_sessions.setdefault(message.from_user.id, {})
     recent_files[(message.from_user.id, "неделя" in session.get("type", ""))] = (df, message.document.file_name)
-    await use_salary(message, state, session, df)
+    await use_salary(message, state, session, df, message.document.file_name)
 
-async def use_salary(message, state, session, df):
-    session["df"] = df
+async def use_salary(message, state, session, df, source):
+    session.update(df=df, salary_source=source)
     report_type = session.get("type", "")
     if "Сравнительный" in report_type:
         await process_comparative_report(message, df.copy(), "неделя" in report_type)
@@ -959,7 +960,7 @@ async def reuse_salary(call, state):
     cached = recent_files.get((call.from_user.id, "неделя" in session.get("type", "")))
     if cached:
         await call.message.answer(f"Используем: {cached[1]}")
-        await use_salary(call.message, state, session, cached[0].copy())
+        await use_salary(call.message, state, session, cached[0].copy(), cached[1])
 
 @dp.callback_query(ReportFSM.waiting_for_group_number, F.data.startswith("pick_group:"))
 async def pick_group(call, state):
@@ -1091,12 +1092,49 @@ def format_seconds_global(seconds):
         m, h = 0, h + 1
     return f"{h:02d}:{m:02d}:{s:02d}"
 
+def admin_inactivity_alert(df, now):
+    if "Последнее действие" not in df:
+        return None
+
+    inactive = []
+    for _, row in df.iterrows():
+        value = row["Последнее действие"]
+        if not isinstance(value, (str, datetime)):
+            continue
+        if isinstance(value, str) and not re.search(r"\d{4}[-./]\d{1,2}[-./]\d{1,2}|\d{1,2}[-./]\d{1,2}[-./]\d{4}", value):
+            continue
+        day_first = isinstance(value, str) and bool(re.match(r"\s*\d{1,2}[./-]", value))
+        last = pd.to_datetime(value, dayfirst=day_first, errors="coerce")
+        if pd.isna(last):
+            continue
+        last = last.tz_localize(now.tzinfo) if last.tzinfo is None else last.tz_convert(now.tzinfo)
+        elapsed = (now - last).total_seconds()
+        if elapsed > 3600:
+            inactive.append((elapsed, clean_fio_string(row["ФИО"]), last))
+
+    if not inactive:
+        return None
+
+    lines = [f"⚠️ <b>ВНИМАНИЕ — больше часа с последнего действия</b>\nПроверка в {now:%H:%M} МСК"]
+    for elapsed, name, last in sorted(inactive, key=lambda item: (-item[0], item[1])):
+        stamp = last.strftime("%H:%M:%S" if last.date() == now.date() else "%d.%m %H:%M:%S")
+        lines.append(f"• {html.escape(name)} — {stamp} · прошло {format_seconds_global(elapsed)}")
+    return "\n".join(lines)
+
+
 async def process_report(message: Message, state: FSMContext, session: dict):
     df_all = prepare_salary(session["df"])
     target_groups = session.get("target_groups", ["47"])
     gp_averages = session.get("gp_averages", [0.0])
     staff_data = session.get("staff_data", [(1, 1)])
     report_type = session.get("type", "")
+    admin_check_time = None
+    if report_type == "Срез для админки":
+        now = datetime.now(ZoneInfo("Europe/Moscow"))
+        period = salary_period(session.get("salary_source"))
+        if period is None or period[-1] == now.date().isoformat():
+            admin_check_time = now
+
 
     df_all.columns = [str(c).strip() for c in df_all.columns]
     rename_dict = {}
@@ -1247,6 +1285,11 @@ async def process_report(message: Message, state: FSMContext, session: dict):
                 photo=BufferedInputFile(image_data, filename="admin_slice.png"),
                 caption=f"Срез для админки (Группа {target_group})",
             )
+            if admin_check_time is not None:
+                alert = admin_inactivity_alert(df_target_full, admin_check_time)
+                if alert:
+                    for chunk in split_text(alert):
+                        await message.answer(chunk, parse_mode="HTML")
 
     await state.clear()
 
