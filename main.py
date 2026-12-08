@@ -142,6 +142,7 @@ main_kb = ReplyKeyboardMarkup(
 class ReportFSM(StatesGroup):
     compare_first = State()
     compare_second = State()
+    compare_project = State()
     waiting_for_file = State()
     waiting_for_template_choice = State()
     waiting_for_caption = State()
@@ -331,13 +332,36 @@ async def upload_salary_compare(message: Message, state: FSMContext):
             return
         dates = period or data["compare_period"]
         label = " — ".join(dict.fromkeys(dates)) if dates else "Сравнение выгрузок"
-        report = await asyncio.to_thread(workbook, data["compare_totals"], totals, label)
+        projects = sorted({p for p, _ in data["compare_totals"].keys() | totals.keys()})
+        request_id = uuid4().hex[:12]
+        await state.update_data(compare_second_totals=totals, compare_projects=projects,
+                                compare_label=label, compare_request=request_id)
+        await state.set_state(ReportFSM.compare_project)
     except (ValueError, KeyError, TypeError, BadZipFile, OSError) as exc:
         await message.answer(f"Не удалось прочитать выгрузку: {html.escape(str(exc))}. Пришлите файл повторно.")
         return
-    await message.answer_document(BufferedInputFile(report, filename=f"Сравнение ЗП {label}.xlsx"),
-                                  caption="Каждое направление на отдельном листе. Места по ЗП 2.0.")
-    await state.clear()
+    buttons = [[InlineKeyboardButton(text=project, callback_data=f"salary_project:{request_id}:{i}")]
+               for i, project in enumerate(projects)]
+    await message.answer("Выберите направление прозвона для сравнения.",
+                         reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+
+
+@dp.callback_query(ReportFSM.compare_project, F.data.startswith("salary_project:"))
+async def select_salary_project(call: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    _, request_id, index = call.data.split(":")
+    if request_id != data["compare_request"] or not index.isdigit() or int(index) >= len(data["compare_projects"]):
+        await call.answer("Выберите направление в последнем меню.", show_alert=True)
+        return
+    await call.answer()
+    project = data["compare_projects"][int(index)]
+    first, second = ({k: v for k, v in data[key].items() if k[0] == project}
+                     for key in ("compare_totals", "compare_second_totals"))
+    label = data["compare_label"]
+    report = await asyncio.to_thread(workbook, first, second, label)
+    filename = re.sub(r"[^\w .–—-]", "_", project)[:80]
+    await call.message.answer_document(BufferedInputFile(report, filename=f"{filename} {label}.xlsx"),
+                                       caption=f"{html.escape(project)} · Места по ЗП 2.0")
 
 
 @dp.message(F.text.in_([
