@@ -5,6 +5,7 @@ from collections import defaultdict
 
 import openpyxl
 import xlsxwriter
+from matplotlib.figure import Figure
 
 
 def read_totals(stream):
@@ -46,6 +47,52 @@ def rates(counts):
     return (success / hits if hits else None, hits / calls if calls else None)
 
 
+def ranked_rows(first, second, project, groups, metric):
+    rows = [(g, rates(first.get((project, g)))[metric],
+             rates(second.get((project, g)))[metric]) for g in groups]
+    return sorted(rows, key=lambda row: (row[2] is None, -(row[2] or 0), row[0]))
+
+
+def comparison_png(first, second, project, period):
+    groups = {g for p, g in first.keys() | second.keys() if p == project}
+    figure = Figure(figsize=(13, 2.8 + .78 * len(groups)), dpi=120)
+    figure.subplots_adjust(left=.085, right=.985, bottom=.13, top=.75, wspace=.28)
+    figure.text(.03, .92, project, fontsize=18, fontweight="bold", color="#182D41")
+    figure.text(.03, .84, period + "   •   Срез 1 — Зарплаты   •   Срез 2 — Зарплаты 2.0", fontsize=12)
+    for metric, axis in enumerate(figure.subplots(1, 2)):
+        rows = ranked_rows(first, second, project, groups, metric)
+        maximum = max((value or 0 for _, old, new in rows for value in (old, new)), default=0) or 1
+        axis.set_title(["Конверсия по дозвону", "Дозвон до человека"][metric],
+                       loc="left", fontweight="bold", fontsize=15, pad=12)
+        labels = []
+        for i, (group, old, new) in enumerate(rows):
+            rank = 1 + sum(n is not None and n > new for _, _, n in rows) if new is not None else "—"
+            labels.append(f"{rank}. Гр. {group}")
+            for y, value, color, name in [(i-.18, old, "#5D7087", "Зарплаты"),
+                                           (i+.18, new, "#007B75", "Зарплаты 2.0")]:
+                width = (value or 0) / maximum
+                axis.barh(y, width, height=.32, color=color)
+                number = "нет данных" if value is None else f"{100*value:.2f}%".replace(".", ",")
+                if width >= .53:
+                    axis.text(.015, y, name, va="center", color="white", fontsize=10)
+                    axis.text(width-.015, y, number, ha="right", va="center", color="white", fontsize=10)
+                else:
+                    axis.text(width+.012, y, f"{name} · {number}", va="center", fontsize=9)
+            change = "—" if old is None or new is None else f"{100*(new-old):+.2f}".replace(".", ",")
+            axis.text(1.05, i, change, va="center", fontsize=11)
+        axis.set_yticks(range(len(labels)), labels)
+        axis.set_xlim(0, 1.25)
+        axis.set_ylim(len(labels)-.47, -.55)
+        axis.set_xticks([])
+        axis.tick_params(length=0)
+        for spine in axis.spines.values():
+            spine.set_visible(False)
+    figure.text(.03, .045, "Места по срезу 2. Справа от полос — разница между срезами в процентных пунктах.", fontsize=11)
+    output = io.BytesIO()
+    figure.savefig(output, format="png")
+    return output.getvalue()
+
+
 def workbook(first, second, period):
     stream = io.BytesIO()
     book = xlsxwriter.Workbook(stream, {"in_memory": True, "strings_to_formulas": False,
@@ -72,9 +119,7 @@ def workbook(first, second, period):
         start = 5 + (height + 19) // 20
         for metric, label in enumerate(["Конверсия по дозвону", "Дозвон до человека"]):
             offset = metric * 6
-            rows = [(g, rates(first.get((project, g)))[metric],
-                     rates(second.get((project, g)))[metric]) for g in groups]
-            rows.sort(key=lambda t: (t[2] is None, -(t[2] or 0), t[0]))
+            rows = ranked_rows(first, second, project, groups, metric)
             sheet.write_row(start, offset, ["Группа", "Зарплаты", "Зарплаты 2.0", "Разница, п. п."], head)
             chart = book.add_chart({"type": "bar"})
             for i, (g, old, new) in enumerate(rows, 1):

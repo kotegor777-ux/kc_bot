@@ -13,7 +13,7 @@ import matplotlib.pyplot as plt
 from uuid import uuid4
 from zipfile import BadZipFile
 from aiogram.exceptions import TelegramAPIError
-from salary_compare import read_totals, workbook
+from salary_compare import comparison_png, read_totals, workbook
 from rating import CONFIG, calculate_rating, counts, growth, money, summary
 from datetime import timedelta, time as datetime_time
 import matplotlib.colors as mcolors
@@ -360,6 +360,11 @@ async def select_salary_project(call: CallbackQuery, state: FSMContext):
     label = data["compare_label"]
     report = await asyncio.to_thread(workbook, first, second, label)
     filename = re.sub(r"[^\w .–—-]", "_", project)[:80]
+    try:
+        picture = await asyncio.to_thread(comparison_png, first, second, project, label)
+        await call.message.answer_photo(BufferedInputFile(picture, filename=f"{filename}.png"))
+    except TelegramAPIError:
+        await call.message.answer("Telegram не принял картинку. Отправляю диаграммы в Excel.")
     await call.message.answer_document(BufferedInputFile(report, filename=f"{filename} {label}.xlsx"),
                                        caption=f"{html.escape(project)} · Места по ЗП 2.0")
 
