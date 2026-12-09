@@ -1263,18 +1263,17 @@ async def process_report(message: Message, state: FSMContext, session: dict):
                 target_group, sum_vsego, sum_usp, real_avg_usp, gp_avg_val, averages["Рабочее время"]
             )
             post_key = uuid4().hex
-            cached_group_posts[post_key] = {
+            post = {
                 "img": image_data, "text": group_post_text, "group": target_group, "owner": message.chat.id,
+                "alternate_text": build_stars_message(df_target_full, target_group, real_avg_usp, gp_avg_val),
+                "stars_active": False,
             }
-            send_markup = InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text="📤 Отправить в группу", callback_data=f"send_group:{post_key}")],
-                [InlineKeyboardButton(text="✏️ Изменить текст", callback_data=f"edit_caption:{post_key}")],
-            ])
+            cached_group_posts[post_key] = post
             await message.answer_photo(
                 photo=BufferedInputFile(image_data, filename="group_slice.png"),
                 caption=group_post_text,
                 parse_mode="HTML",
-                reply_markup=send_markup,
+                reply_markup=group_post_keyboard(post_key, post),
             )
         else:
             admin_report_text = generate_admin_text(df_all, shtat, smena, gp_avg_text, real_avg_usp, real_avg_dozvon, target_group)
@@ -1319,6 +1318,62 @@ def build_group_message_text(group, calls, successful, conversion, gp_average, w
     return "\n".join(lines)
 
 
+def build_stars_message(df, group, conversion, gp_average):
+    group_percent = fmt_pct_comma(conversion) if conversion is not None else "нет данных"
+    lines = [
+        f"⭐ <b>Звёздочки по успешкам · группа {group}</b>",
+        f"Конверсия по дозвону по ГП — <b>{fmt_pct_comma(gp_average)}</b>",
+        f"Конверсия по дозвону по {group}-й группе — <b>{group_percent}</b>",
+        "",
+    ]
+    tags = get_tags_map()
+    leaders = df.assign(success_count=df["Успешные"].map(clean_num_val))
+    leaders = leaders.loc[leaders["success_count"].gt(0)].nlargest(5, "success_count")
+    for icon, (_, row) in zip(("⭐", "🌟", "✨", "⭐", "⭐"), leaders.iterrows()):
+        operator = get_tag_for_fio(row["ФИО"], tags)[:80]
+        lines.append(f"{icon} {html.escape(operator)} — <b>{fmt_int_space(row['success_count'])}</b>")
+    if leaders.empty:
+        lines.append("За этот срез успешных заявок пока нет.")
+    lines.extend([
+        "",
+        "Выходы открыты строго с <b>8:00 по МСК</b>, раньше не выходим!!!",
+        "Стараемся все выйти раньше <b>9:30</b>, дабы набрать больше успешных, подтянуть % заходов, "
+        "обработать больше заявок, ну и баблишка насобирать.",
+        "",
+        "Всем спасибо за смену, добрых снов ❤️",
+    ])
+    return "\n".join(lines)
+
+
+def group_post_keyboard(key, post):
+    rows = [
+        [InlineKeyboardButton(text="📤 Отправить в группу", callback_data=f"send_group:{key}")],
+        [InlineKeyboardButton(text="✏️ Изменить текст", callback_data=f"edit_caption:{key}")],
+    ]
+    if "alternate_text" in post:
+        label = "📊 Автоматический текст" if post["stars_active"] else "⭐ Сообщение 6 · Звёздочки"
+        rows.insert(0, [InlineKeyboardButton(text=label, callback_data=f"switch_slice:{key}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@dp.callback_query(F.data.startswith("switch_slice:"))
+async def switch_group_post_caption(call: CallbackQuery, state: FSMContext):
+    key = call.data.split(":", 1)[1]
+    post = cached_group_posts.get(key)
+    if not post or post.get("owner") != call.from_user.id or "alternate_text" not in post:
+        await call.answer("Срез недоступен", show_alert=True)
+        return
+    await call.answer()
+    updated = {**post, "text": post["alternate_text"], "alternate_text": post["text"],
+               "stars_active": not post["stars_active"]}
+    await call.message.edit_caption(caption=updated["text"], parse_mode="HTML",
+                                    reply_markup=group_post_keyboard(key, updated))
+    if cached_group_posts.get(key) is post:
+        post.update(updated)
+    if (await state.get_data()).get("caption_key") == key:
+        await state.clear()
+
+
 @dp.callback_query(F.data.startswith("edit_caption:"))
 async def edit_caption(call, state):
     key = call.data.split(":",1)[1]
@@ -1344,7 +1399,7 @@ async def save_caption(message, state):
         return
     text = html.escape(message.text)
     key = data["caption_key"]
-    markup = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="📤 Отправить в группу", callback_data=f"send_group:{key}")],[InlineKeyboardButton(text="✏️ Изменить текст", callback_data=f"edit_caption:{key}")]])
+    markup = group_post_keyboard(key, post)
     await bot.edit_message_caption(chat_id=message.chat.id, message_id=data["caption_message"], caption=text, parse_mode="HTML", reply_markup=markup)
     post["text"] = text
     await state.clear()
