@@ -1952,8 +1952,14 @@ KPI_ACTIONS = {
 
 
 def salary_period(name):
-    dates = re.findall(r"\b(\d{2})\.(\d{2})\.(\d{4})\b", name or "")
-    return tuple(f"{year}-{month}-{day}" for day, month, year in dates[:2]) if len(dates) >= 2 else None
+    dates = re.findall(r"(?<!\d)(\d{2})[._-](\d{2})[._-](\d{4})(?!\d)", name or "")
+    if len(dates) < 2:
+        return None
+    try:
+        pair = tuple(datetime(int(year), int(month), int(day)).date().isoformat() for day, month, year in dates[:2])
+        return pair if pair[0] <= pair[1] else None
+    except ValueError:
+        return None
 
 
 def remember_rating(user, frame, name):
@@ -1999,23 +2005,128 @@ def rating_chart(title, rows, highlight=None, suffix=""):
         plt.close(fig)
 
 
-def weekly_focus(frame, group):
-    operators = frame.assign(cr=frame["% успешных по дозвону"].apply(percent_value))
-    selected = operators[operators["Всего"].apply(clean_num_val).gt(0)].nsmallest(5, "cr").dropna(subset=["cr"])
-    lines = [f"Фокус-группа · {group} группа"]
+def focus_dates(source, period="Неделя"):
+    dates = salary_period(source)
+    if not dates:
+        return None, None
+    end = datetime.fromisoformat(dates[1]).date()
+    if period == "Неделя":
+        return end + timedelta(days=1), end + timedelta(days=7)
+    first = (end.replace(day=28) + timedelta(days=4)).replace(day=1)
+    last = (first.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1)
+    return first, last
+
+
+def focus_deadline(source, period="Неделя"):
+    _, end = focus_dates(source, period)
+    return end.strftime("%d.%m") if end else "конца следующего периода (дата файла не указана)"
+
+
+def weekly_focus(frame, group, source=None, period="Неделя"):
+    operators = frame.assign(cr=frame["% успешных по дозвону"].apply(percent_value),
+                             shifts_num=frame["Смен"].apply(clean_num_val),
+                             calls_num=frame["Всего"].apply(clean_num_val),
+                             wins_num=frame["Успешные"].apply(clean_num_val),
+                             work_num=frame["Рабочее время"].apply(parse_time_seconds_global))
+    operators = operators[(operators.shifts_num > 0) & (operators.calls_num > 0) & operators.cr.notna()].copy()
+    if operators.empty:
+        return "Нет строк с достаточными данными для расчёта фокус-группы."
+    operators = operators.sort_values(["cr", "calls_num"], ascending=[True, False])
+    selected = operators.head(5)
+    group_calls = frame["Всего"].map(clean_num_val).sum()
+    reached = group_calls - frame["Недозвон"].map(clean_num_val).sum() - frame["Некоректные"].map(clean_num_val).sum()
+    group_cr = frame["Успешные"].map(clean_num_val).sum() * 100 / reached if reached > 0 else float("nan")
+    hours_ref = operators.work_num.sum() / operators.shifts_num.sum()
+    deadline = focus_deadline(source, period)
+    lines = [f"{len(selected)} сотрудников с самой низкой конверсией по дозвону при среднем показателе группы {fmt_pct_comma(group_cr)}. "
+             "Объём и рабочее время указаны в среднем на смену по срезу.", ""]
     for _, row in selected.iterrows():
-        shifts = clean_num_val(row["Смен"])
-        if shifts <= 0:
+        lines.append(f"{clean_fio_string(row['ФИО'])} — {fmt_pct_comma(row.cr)}, "
+                     f"{row.wins_num / row.shifts_num:.0f} успешных / {row.calls_num / row.shifts_num:.0f} обработанных, "
+                     f"{format_seconds_global(row.work_num / row.shifts_num)}.")
+    if len(operators) > len(selected):
+        r = operators.iloc[len(selected)]
+        lines.extend(["", f"Ближайшая зона риска — {clean_fio_string(r['ФИО'])}, {fmt_pct_comma(r.cr)}. Держу под своим контролем вместе с основной группой."])
+    names = ", ".join(clean_fio_string(r["ФИО"]).split()[0] for _, r in selected.head(3).iterrows())
+    low_hours = ", ".join(clean_fio_string(r["ФИО"]).split()[0] for _, r in selected.iterrows() if r.work_num / r.shifts_num < hours_ref)
+    low_volume = [clean_fio_string(r["ФИО"]).split()[0] for _, r in selected.iterrows() if r.calls_num < 100]
+    lo, hi = selected.cr.min(), selected.cr.max()
+    goal_lo = max(3.0, math.ceil(hi * 10) / 10 + .1)
+    goal_hi = max(goal_lo + .5, math.floor(group_cr * 10) / 10 if math.isfinite(group_cr) else goal_lo + .5)
+    lines.extend(["", "Инструменты контроля и работы", "",
+        "• Выставить каждому индивидуальный план по успешным с учётом его объёма разговоров. Контролировать выполнение в чате фокус-группы, просадки разбирать в ЛС в ту же смену.",
+        "• Публиковать общий срез в рабочем чате, а в чате фокус-группы отмечать сотрудников тегами и давать каждому конкретную задачу на следующую смену.",
+        "• Ежедневно показывать динамику по дню в разрезе ГП и отмечать тех, кто прибавил.",
+        f"• Проводить от 6 параллелек в день. В первую очередь — {names}. Разобрать качество отработки клиентов, возражения и дожимы."
+        + (f" Дополнительно контролировать продуктивное время и статусы: {low_hours}." if low_hours else ""),
+        *(["• Малый объём за период: " + ", ".join(low_volume) + ". Сначала набрать достаточное число разговоров, затем оценивать устойчивость конверсии."] if low_volume else []),
+        "", f"🔮 Цели до {deadline}:", "",
+        f"1) Поднять конверсию участников с текущего диапазона {fmt_pct_comma(lo)}–{fmt_pct_comma(hi)} до {fmt_pct_comma(goal_lo)}–{fmt_pct_comma(goal_hi)}.",
+        f"2) Вывести из критической зоны минимум {min(3, len(selected))} из {len(selected)} операторов. Для выхода из фокус-группы ориентир — от {fmt_pct_comma(goal_lo)} по дозвону в следующем срезе."])
+    return "\n\n".join(lines[:1]) + "\n" + "\n".join(lines[1:])
+
+
+def rating_focus(frame, period, source, plan_source=None):
+    ranking = calculate_rating(frame)
+    rows = ranking[ranking["Группа"].eq("47")].copy()
+    if rows.empty:
+        raise ValueError("В рейтинге нет операторов 47 группы.")
+    rows["До перехода"] = rows["До перехода"].map(lambda v: float(v) if pd.notna(v) else float("nan"))
+    current = counts(ranking, "47")
+    deadline = focus_deadline(plan_source or source, period)
+    lines = []
+    moved_into_top = 0
+    selected_ids = set()
+    methods = {
+        2: "контроль качества отработки клиентов, параллельки и дожимы",
+        3: "увеличение продуктивного времени, контроль статусов и темпа обработки заявок",
+        4: "контроль выхода в смену, разбор возражений и отработку дожимов",
+    }
+    for cat, limit in ((2, 4), (3, 4), (4, 3)):
+        candidates = rows[rows["Категория"].eq(cat)].dropna(subset=["До перехода"]).sort_values("До перехода").head(limit)
+        if candidates.empty:
             continue
-        hours = format_seconds_global(parse_time_seconds_global(row["Рабочее время"]) / shifts)
-        calls = round(clean_num_val(row["Всего"]) / shifts)
-        wins = round(clean_num_val(row["Успешные"]) / shifts)
-        lines.append(f"• {clean_fio_string(row['ФИО'])} · {fmt_pct_comma(row['cr'])} · {wins}/{calls} · {hours} на смену")
-    if len(lines) == 1:
-        lines.append("Нет строк с достаточными данными для расчёта.")
+        lines.append(f"В {cat-1}-ю категорию вывести {len(candidates)} сотрудников из {cat}-й через {methods[cat]}:")
+        for i, (_, r) in enumerate(candidates.iterrows(), 1):
+            lines.append(f"{i}) {clean_fio_string(r['ФИО'])} — {money(r['До перехода'])}")
+            selected_ids.add(r["ID"])
+        if cat == 4:
+            moved_into_top = len(candidates)
+        lines.append("")
+    metrics = frame.set_index("ID") if "ID" in frame and not frame["ID"].duplicated().any() else None
+    risk = rows[rows["Категория"].isin([4,5]) & ~rows["ID"].isin(selected_ids)].copy()
+    if metrics is not None:
+        risk["cr"] = risk["ID"].map(metrics["% успешных по дозвону"].apply(percent_value))
+        risk["calls"] = risk["ID"].map(metrics["Всего"].apply(clean_num_val))
+        risk = risk.sort_values(["Категория","cr"], ascending=[False,True], na_position="last")
     else:
-        lines.append("На следующую смену: разобрать начало звонка и возражения, задать план по успешным и проверить динамику в конце смены.")
-    return "\n".join(lines)
+        risk = risk.sort_values(["Категория","До перехода"], ascending=[False,True])
+    if not risk.empty:
+        lines.append("⚠️ На индивидуальном контроле по 4–5-й категориям")
+        for i, (_, r) in enumerate(risk.head(3).iterrows(), 1):
+            cr = r.get("cr", float("nan"))
+            calls = r.get("calls", float("nan"))
+            detail = f", конверсия {fmt_pct_comma(cr)}" if pd.notna(cr) else ""
+            task = (f"Обработано {calls:.0f} за период: сначала набираем объём для оценки конверсии." if pd.notna(calls) and calls < 100
+                    else "Приоритет — параллельки, разбор потерянных успешных, контроль продуктивных часов и качества отработки.")
+            lines.append(f"{i}) {clean_fio_string(r['ФИО'])} — {r['Категория']}-я категория, {money(r['До перехода'])}{detail}. {task}")
+        lines.append("")
+    lines.extend([f"🔮 Прогноз до {deadline} при выполнении переводов", "", "Итого в 1–3-й категориях:",
+                  f"Сейчас: {sum(current[:3])}", f"Планирую: {sum(current[:3])+moved_into_top}"])
+    shown = rows.sort_values(["Категория","Место"])
+    fig, ax = plt.subplots(figsize=(11, max(3, len(shown)*.30+1)))
+    try:
+        ax.axis("off")
+        table = ax.table(cellText=[[clean_fio_string(r["ФИО"]), money(r["До перехода"]) if pd.notna(r["До перехода"]) else "0 ₽", str(r["Категория"])] for _,r in shown.iterrows()],
+                         colLabels=["ФИО","До перехода","Категория"], cellLoc="left", loc="center", colWidths=[.68,.17,.15])
+        table.auto_set_font_size(False);table.set_fontsize(9);table.scale(1,1.3)
+        for i,(_,r) in enumerate(shown.iterrows(),1):
+            table[(i,2)].set_facecolor("#d8e6bf" if r["Категория"]<=3 else "#e8b6b6")
+        for j in range(3):table[(0,j)].set_facecolor("#d8d1e6")
+        buf=io.BytesIO();fig.savefig(buf,format="png",bbox_inches="tight",dpi=150)
+        return buf.getvalue(), "\n".join(lines)
+    finally:
+        plt.close(fig)
 
 
 async def send_rating_summary(message, ranking, source):
@@ -2306,6 +2417,7 @@ def focus_menu(period):
     week = period == "Неделя"
     suffix = "неделя" if week else "месяц"
     labels = {
+        "rating": "Рейтинг операторов (КПАЙ)",
         "slice": "Срез за неделю" if week else "Срез за месяц",
         "comp": f"Сравнение по ГП {suffix}",
         "zakhod": f"% захода {suffix}",
@@ -2329,7 +2441,7 @@ async def open_focus(message: Message, state: FSMContext):
                          reply_markup=focus_menu("Месяц" if month else "Неделя"))
 
 
-@dp.callback_query(F.data.regexp(r"^focus:[wm]:(slice|comp|zakhod|collect|staff)$"))
+@dp.callback_query(F.data.regexp(r"^focus:[wm]:(rating|slice|comp|zakhod|collect|staff)$"))
 async def choose_focus(call: CallbackQuery, state: FSMContext):
     await call.answer()
     await state.clear()
@@ -2342,13 +2454,27 @@ async def choose_focus(call: CallbackQuery, state: FSMContext):
         return
     if kind == "collect":
         data = focus_data.get(call.message.chat.id, {})
-        sections = [text for key in ("comp", "slice", "zakhod", "staff")
-                    if (item := data.get((period, key))) for _, text in [item]]
+        sections = [(key, data[(period,key)]) for key in ("rating","slice","comp","zakhod","staff") if (period,key) in data]
         if not sections:
-            await call.message.answer("Сначала загрузи хотя бы одну выгрузку из этого меню.")
+            await call.message.answer("Сначала загрузи выгрузки из этого меню.")
             return
-        for chunk in split_text(f"Фокусировка · {period}\n\n" + "\n\n".join(sections)):
-            await call.message.answer(chunk)
+        # A weekly salary file is the authoritative planning date; reject conflicting weekly periods.
+        dates = {salary_period(data[(period,k)][0]) for k in ("slice","comp") if (period,k) in data and salary_period(data[(period,k)][0])}
+        if len(dates)>1:
+            await call.message.answer("Периоды недельного среза и сравнения по ГП различаются. Загрузи оба за одну неделю.")
+            return
+        plan_source = next((data[(period,k)][0] for k in ("slice","comp") if (period,k) in data and salary_period(data[(period,k)][0])), None)
+        missing=[label for k,label in (("rating","рейтинг КПАЙ"),("slice","недельный срез"),("comp","сравнение по ГП"),("zakhod","заходы")) if (period,k) not in data]
+        if missing:await call.message.answer("Не загружено: "+", ".join(missing)+". Отправляю готовые разделы отдельно.")
+        for key,item in sections:
+            source,text=item[:2]
+            image=item[2] if len(item)>2 else None
+            if key=="rating" and len(item)>3:
+                image,text=rating_focus(item[3],period,source,plan_source)
+            if image:
+                await call.message.answer_photo(BufferedInputFile(image,filename=f"focus-{key}.png"))
+            for chunk in split_text(text):
+                await call.message.answer(chunk)
         return
     await state.set_state(ReportFSM.waiting_for_focus_file)
     await state.update_data(focus_kind=kind, focus_period=period)
@@ -2387,8 +2513,7 @@ def slice_image(frame, period, source):
     )
     text = (f"{period} · {source}\nГруппа 47 · конверсия {fmt_pct_comma(cr) if cr is not None else '—'}\n"
             f"Продуктивное время {averages['Рабочее время']} на смену.\n\n"
-            f"{weekly_focus(group, '47')}\n"
-            "План: поставить индивидуальные цели по успешным, разобрать звонки на параллельках и проверить динамику к концу периода.")
+            f"{weekly_focus(group, '47', source, period)}")
     return image.getvalue(), text
 
 
@@ -2425,13 +2550,13 @@ async def upload_focus(message: Message, state: FSMContext):
     period, kind = setup["focus_period"], setup["focus_kind"]
     source = message.document.file_name or "Excel"
     dates = salary_period(source)
-    if period == "Месяц" and dates and (not dates[0].endswith("-01") or dates[0][:7] != dates[1][:7]):
+    if period == "Месяц" and kind != "rating" and dates and (not dates[0].endswith("-01") or dates[0][:7] != dates[1][:7]):
         await message.answer("Для месячного отчёта нужен Excel с 1-го числа по дату среза в том же месяце.")
         return
     try:
         file = await bot.download(message.document)
         frame = pd.read_excel(file)
-        if kind != "zakhod":
+        if kind not in ("zakhod", "rating"):
             frame = prepare_salary(frame)
         if kind == "comp":
             if select_group(frame, "47").empty:
@@ -2443,11 +2568,15 @@ async def upload_focus(message: Message, state: FSMContext):
                 except ValueError:
                     pass
         else:
-            image, text = (focus_zakhod if kind == "zakhod" else slice_image)(frame, period, source)
+            if kind == "rating":
+                plan_source = next((focus_data.get(message.chat.id, {}).get((period,k),(None,))[0] for k in ("slice","comp") if salary_period(focus_data.get(message.chat.id, {}).get((period,k),(None,))[0])), None)
+                image, text = rating_focus(frame, period, source, plan_source)
+            else:
+                image, text = (focus_zakhod if kind == "zakhod" else slice_image)(frame, period, source)
             await message.answer_photo(BufferedInputFile(image, filename=f"{kind}.png"))
             for chunk in split_text(text):
                 await message.answer(chunk)
-            focus_data.setdefault(message.chat.id, {})[(period, kind)] = (source, text)
+            focus_data.setdefault(message.chat.id, {})[(period, kind)] = (source, text, image, frame if kind == "rating" else None)
             if period == "Месяц" and kind == "slice":
                 try:
                     ranking = remember_rating(message.chat.id, frame, source)
