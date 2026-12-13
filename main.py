@@ -1852,24 +1852,37 @@ async def process_comparative_report(message: Message, df: pd.DataFrame, is_week
         target = comparable[comparable["Группа"].eq("47")]
         row = target.iloc[0]
         leader = comparable.iloc[0]
-        label = focus_period
-        text = (f"Сравнительный по ГП · {source or label}\n"
-                f"47 группа · конверсия {fmt_pct_comma(row['CR%'])} · кластер {fmt_pct_comma(total_cr)}\n"
-                f"Лидер · {leader['Группа']} группа, {fmt_pct_comma(leader['CR%'])}\n"
-                f"Обработано {fmt_int_space(row['ОБРАБОТАНО'])}, успешных {fmt_int_space(row['УСПЕШНЫЕ'])}\n"
-                f"Продуктивное время {format_seconds_global(row['Продуктивное_сек_оп'])}, "
-                f"у рабочего места {fmt_pct_comma(row['У_раб_места'])}.")
-        drivers = []
-        if row["У_раб_места"] < total_rab_mesto:
-            drivers.append(f"время у рабочего места до {fmt_pct_comma(total_rab_mesto)}")
-        if row["ЗАЯВОК НА ОП"] < total_zayavok_op:
-            drivers.append(f"темп обработки до {total_zayavok_op:.0f} заявок на смену")
-        if row["CR%"] < total_cr:
-            drivers.append(f"конверсию до {fmt_pct_comma(total_cr)} через разбор звонков")
-        if drivers:
-            text += "\nНа контроле — " + ", ".join(drivers) + "."
+        start, deadline = focus_dates(source, focus_period)
+        dates_text = f"в срок с {start:%d.%m} по {deadline:%d.%m}" if start else "в следующем периоде (даты в названии файла не найдены)"
+        current = float(row["CR%"])
+        leader_cr = float(leader["CR%"])
+        goal_lo = max(math.ceil((current + .15 - 1e-8)*20)/20, math.ceil((leader_cr - 1e-8)*20)/20)
+        goal_hi = goal_lo + .10
+        work = float(row["Продуктивное_сек_оп"])
+        place = float(row["У_раб_места"])
+        pace = float(row["ЗАЯВОК НА ОП"])
+        work_goal = max(work, total_prod_op)
+        place_goal = max(place, total_rab_mesto)
+        pace_goal = max(pace, total_zayavok_op)
+        lead = (f"47 группа является лидером текущего среза с {fmt_pct_comma(current)}; задача — удержать лидерство"
+                if str(leader["Группа"]) == "47" else f"с ориентиром на лидера среза — {leader['Группа']} группу с {fmt_pct_comma(leader_cr)}")
+        text = (
+            f"Необходимо повысить % конверсии по 47 группе с текущих {fmt_pct_comma(current)} до целевых "
+            f"{fmt_pct_comma(goal_lo)}–{fmt_pct_comma(goal_hi)} ({lead}) {dates_text} за счёт:\n\n"
+            f"• Увеличения обработки заявок (текущий объём — {fmt_int_space(row['ОБРАБОТАНО'])}, "
+            f"успешных — {fmt_int_space(row['УСПЕШНЫЕ'])}). Темп обработки — с {pace:.2f} до не менее {math.ceil(pace_goal)} заявок на смену.\n"
+            f"• {'Подтягивания' if work < total_prod_op or place < total_rab_mesto else 'Удержания'} продуктивных часов "
+            f"(текущее значение — {format_seconds_global(work)}) и % у рабочего места ({fmt_pct_comma(place)}). "
+            f"Средние значения по ГП — {format_seconds_global(total_prod_op)} и {fmt_pct_comma(total_rab_mesto)} соответственно. "
+            f"Цели — не ниже {format_seconds_global(work_goal)} и {fmt_pct_comma(place_goal)}.\n\n"
+            "Увеличить выработку времени и конверсию посредством:\n\n"
+            "• Вывода сотрудников штата на полные смены до 8–9 часов в рамках согласованного графика.\n"
+            "• Контроля в чате выходов в смену и завершения смены по формату: количество успешных / количество разговоров / продуктивные часы / % захода.\n"
+            "• Работы с фокус-группой по разделению категорий:\n\n"
+            "  • Категории 1–2 — увеличение продуктивного времени и темпа обработки заявок;\n"
+            f"  • Категории 3–5 — фокус-группа на подтягивание конверсии в срок до {focus_deadline(source, focus_period)}."
+        )
         focus_data.setdefault(message.chat.id, {})[(focus_period, "comp")] = (source, text)
-        await message.answer(text)
 
     itogo_row = {
         "Группа": "ИТОГО",
@@ -1930,10 +1943,17 @@ async def process_comparative_report(message: Message, df: pd.DataFrame, is_week
     plt.savefig(buf, format="jpeg", bbox_inches="tight", dpi=target_dpi)
     buf.seek(0)
     plt.close()
+    image = buf.read()
     await message.answer_photo(
-        photo=BufferedInputFile(buf.read(), filename="comp.jpg"),
+        photo=BufferedInputFile(image, filename="comp.jpg"),
         caption=f"Сравнение по ГП · {focus_period}" if focus_period else f"Сравнительный {'(Неделя)' if is_weekly else '(День)'}",
     )
+    if focus_period:
+        item = focus_data.get(message.chat.id, {}).get((focus_period, "comp"))
+        if item:
+            focus_data[message.chat.id][(focus_period, "comp")] = (item[0], item[1], image)
+            for chunk in split_text(item[1]):
+                await message.answer(chunk)
 
 focus_data = {}
 rating_files = {}
@@ -2471,6 +2491,8 @@ async def choose_focus(call: CallbackQuery, state: FSMContext):
             image=item[2] if len(item)>2 else None
             if key=="rating" and len(item)>3:
                 image,text=rating_focus(item[3],period,source,plan_source)
+            if key=="zakhod":
+                text += f"\n\n🔮 Цели до {focus_deadline(plan_source or source, period)}: удерживать общий показатель не ниже 80%, индивидуально вывести операторов ниже 75% к 80% и закрепить результат повторной проверкой звонков."
             if image:
                 await call.message.answer_photo(BufferedInputFile(image,filename=f"focus-{key}.png"))
             for chunk in split_text(text):
@@ -2511,9 +2533,7 @@ def slice_image(frame, period, source):
         (calls - missed) / calls * 100 if calls else None, averages,
         f"Группа 47 | {period} · на смену | Операторов: {len(group)} | ГП: {fmt_pct_comma(gp_cr)}",
     )
-    text = (f"{period} · {source}\nГруппа 47 · конверсия {fmt_pct_comma(cr) if cr is not None else '—'}\n"
-            f"Продуктивное время {averages['Рабочее время']} на смену.\n\n"
-            f"{weekly_focus(group, '47', source, period)}")
+    text = weekly_focus(group, "47", source, period)
     return image.getvalue(), text
 
 
