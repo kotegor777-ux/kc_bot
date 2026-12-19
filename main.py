@@ -2693,7 +2693,7 @@ def cluster_rows(totals, staff):
     ]
 
 
-def cluster_picture(rows, staff):
+def cluster_picture(rows):
     from matplotlib.figure import Figure
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.patches import Rectangle
@@ -2701,18 +2701,19 @@ def cluster_picture(rows, staff):
     FigureCanvasAgg(fig)
     ax = fig.add_axes([0.025, 0.045, 0.95, 0.91])
     ax.set_xlim(0, 1)
-    ax.set_ylim(0, 9)
+    ax.set_ylim(0, 8)
     ax.axis("off")
     widths = (0.62, 0.19, 0.19)
     def cell(x, y, width, value, fill="white", bold=False, align="center"):
         ax.add_patch(Rectangle((x, y), width, 1, facecolor=fill, edgecolor="#dedede", linewidth=0.8))
         xpos = x + 0.012 if align == "left" else x + width / 2
-        ax.text(xpos, y + 0.5, value, ha=align, va="center", fontsize=12,
-                color="#171717", fontweight="bold" if bold else "normal")
-    cell(0, 8, widths[0], "-", "#ffff69", True)
-    cell(widths[0], 8, widths[1], "ШТАТ:", "#fff5d5", True)
-    cell(sum(widths[:2]), 8, widths[2], str(staff), "#fff5d5")
-    cell(0, 7, 1, "8 кластер", bold=True)
+        return ax.text(xpos, y + 0.5, value, ha=align, va="center", fontsize=12,
+                       color="#171717", fontweight="bold" if bold else "normal")
+    title = cell(0, 7, 1, "8 кластер", bold=True)
+    fig.canvas.draw()
+    bounds = title.get_window_extent(renderer=fig.canvas.get_renderer())
+    left, right = ax.transData.inverted().transform([(bounds.x0, bounds.y0 - 1), (bounds.x1, bounds.y0 - 1)])
+    ax.plot([left[0], right[0]], [left[1], right[1]], color="#171717", linewidth=1.1)
     for i, (label, number, pct) in enumerate(rows):
         y = 6 - i
         cell(0, y, widths[0], label, align="left")
@@ -2776,14 +2777,14 @@ async def finish_cluster_report(message: Message, state: FSMContext):
         await message.answer("Сначала отправь дневной Excel-файл.")
         return
     rows = cluster_rows(totals, staff)
-    report = "8 кластер\nШТАТ: " + str(staff) + "\n\n" + "\n".join(
+    report = "<b><u>8 кластер</u></b>\n\n" + "\n".join(
         f"{label} {number}" + (f" {pct}" if pct else "") for label, number, pct in rows)
     try:
-        picture = await asyncio.to_thread(cluster_picture, rows, staff)
+        picture = await asyncio.to_thread(cluster_picture, rows)
         await message.answer_photo(BufferedInputFile(picture, filename="cluster-report.png"))
     except Exception:
         await message.answer("Картинка недоступна, отправляю текстовый отчёт.")
-    await message.answer(report)
+    await message.answer(report, parse_mode="HTML")
     if totals["count"] > staff:
         await message.answer("Обрати внимание: по файлу операторов в линии больше, чем указанный штат.")
     await state.clear()
