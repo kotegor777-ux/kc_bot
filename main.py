@@ -135,6 +135,7 @@ MENU_SECTIONS = {
     "📊 Срезы и отчёты": [
         ["Срез для группы", "Срез для админки"], ["Срез для наставников", "Заход %"],
         ["Отчет в группу неделя", "Результаты за месяц"],
+        ["Отчет за кластер"],
     ],
     "👥 Операторы и рейтинг": [["Анализ операторов", "Рейтинг 8 кластер"], ["Фокусировка"]],
     "📈 Сравнения": [["Сравнительный по ГП", "Сравнительный по ГП неделя"], ["Сравнить ЗП 1 и 2.0"]],
@@ -177,6 +178,8 @@ class ReportFSM(StatesGroup):
     waiting_for_cp_file = State()
 
     waiting_for_focus_file = State()
+    waiting_for_cluster_file = State()
+    waiting_for_cluster_staff = State()
 
 user_sessions = {}
 recent_files = {}
@@ -2609,6 +2612,183 @@ async def upload_focus(message: Message, state: FSMContext):
         return
     await state.clear()
 
+
+
+
+# ==================== ОТЧЁТ ЗА КЛАСТЕР ====================
+CLUSTER_PLAN_RATE = 0.45
+
+
+def cluster_totals(frame):
+    """Сводка дневной выгрузки по всем операторам загруженного кластера."""
+    frame = frame.copy()
+    frame.columns = frame.columns.astype(str).str.strip()
+    required = {"ID", "ФИО", "Смен", "Всего", "Рабочее время",
+                "Время в звонках", "Время ожидания заявки"}
+    missing = required - set(frame.columns)
+    if missing:
+        raise ValueError("Не хватает столбцов: " + ", ".join(sorted(missing)))
+    ids = pd.to_numeric(frame["ID"], errors="coerce")
+    named = frame["ФИО"].notna() & frame["ФИО"].astype(str).str.strip().ne("")
+    operators = frame.loc[ids.notna() & ids.gt(0) & named &
+                          ~frame["ФИО"].astype(str).str.match(r"^\s*(итого|среднее|всего)\b", case=False)].copy()
+    if operators.empty:
+        raise ValueError("В файле нет строк с операторами.")
+    if ids.loc[operators.index].duplicated().any():
+        raise ValueError("В выгрузке повторяются ID. Нужен один дневной срез.")
+    def numbers(column):
+        values = pd.to_numeric(operators[column].astype(str)
+                               .str.replace(r"[\s\u00a0]", "", regex=True)
+                               .str.replace(",", ".", regex=False), errors="coerce")
+        if values.isna().any() or any(not math.isfinite(x) or x < 0 or x % 1 for x in values):
+            raise ValueError(f"Некорректные данные в столбце «{column}».")
+        return values
+    shifts = numbers("Смен")
+    requests = numbers("Всего")
+    if shifts.gt(1).any():
+        raise ValueError("Нужна выгрузка за один день, а не за неделю или месяц.")
+    active = shifts.gt(0)
+    if not active.any():
+        raise ValueError("В выгрузке нет отработанных смен.")
+    if requests.loc[~active].gt(0).any():
+        raise ValueError("Есть обработанные заявки у оператора без смены. Проверьте выгрузку.")
+    count = int(shifts.sum())
+    total = int(requests.loc[active].sum())
+    def duration(col):
+        def seconds(value):
+            if pd.isna(value):
+                raise ValueError(f"Пустое время в столбце «{col}».")
+            if isinstance(value, (int, float)):
+                result = float(value) * 86400
+            else:
+                result = parse_time_seconds_global(value)
+            if not math.isfinite(result) or result < 0:
+                raise ValueError(f"Некорректное время в столбце «{col}».")
+            return result
+        return float(operators.loc[active, col].map(seconds).sum())
+    return {"count": count, "total": total,
+            "work": duration("Рабочее время"),
+            "calls": duration("Время в звонках"),
+            "wait": duration("Время ожидания заявки")}
+
+
+def cluster_rows(totals, staff):
+    count, total = totals["count"], totals["total"]
+    def rounded(n):
+        return math.floor(n + 0.5)
+    # Use a normal H:MM:SS display, including durations below one hour.
+    def clock(n):
+        seconds = rounded(n)
+        hours, rem = divmod(seconds, 3600)
+        minutes, sec = divmod(rem, 60)
+        return f"{hours}:{minutes:02d}:{sec:02d}"
+    return [
+        ("1. Кол-во операторов в линии:", str(count), f"({rounded(count / staff * 100)}%)"),
+        ("2. Кол-во обработанных заявок:", str(total), ""),
+        ("3. Ср. кол-во заявок на оператора:", str(rounded(total / count)), ""),
+        ("4. Ср. продуктивные часы:", clock(totals["work"] / count), ""),
+        ("5. План:", str(rounded(staff * CLUSTER_PLAN_RATE)), "(45%)"),
+        ("6. Ср. время в звонках:", clock(totals["calls"] / count), ""),
+        ("7. Ср. время ожидания заявки:", clock(totals["wait"] / total) if total else "—", ""),
+    ]
+
+
+def cluster_picture(rows, staff):
+    from matplotlib.figure import Figure
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.patches import Rectangle
+    fig = Figure(figsize=(9, 3.8), dpi=150, facecolor="white")
+    FigureCanvasAgg(fig)
+    ax = fig.add_axes([0.025, 0.045, 0.95, 0.91])
+    ax.set_xlim(0, 1)
+    ax.set_ylim(0, 9)
+    ax.axis("off")
+    widths = (0.62, 0.19, 0.19)
+    def cell(x, y, width, value, fill="white", bold=False, align="center"):
+        ax.add_patch(Rectangle((x, y), width, 1, facecolor=fill, edgecolor="#dedede", linewidth=0.8))
+        xpos = x + 0.012 if align == "left" else x + width / 2
+        ax.text(xpos, y + 0.5, value, ha=align, va="center", fontsize=12,
+                color="#171717", fontweight="bold" if bold else "normal")
+    cell(0, 8, widths[0], "-", "#ffff69", True)
+    cell(widths[0], 8, widths[1], "ШТАТ:", "#fff5d5", True)
+    cell(sum(widths[:2]), 8, widths[2], str(staff), "#fff5d5")
+    cell(0, 7, 1, "8 кластер", bold=True)
+    for i, (label, number, pct) in enumerate(rows):
+        y = 6 - i
+        cell(0, y, widths[0], label, align="left")
+        cell(widths[0], y, widths[1], number, "#fff5d5" if i == 4 else "white")
+        cell(sum(widths[:2]), y, widths[2], pct, bold=i == 0)
+    ax.add_patch(Rectangle((0, 0), 1, 8, fill=False, edgecolor="black", linewidth=2))
+    out = io.BytesIO()
+    fig.savefig(out, format="png", dpi=150, bbox_inches="tight", pad_inches=0.12)
+    return out.getvalue()
+
+
+@dp.message(F.text == "Отчет за кластер")
+async def start_cluster_report(message: Message, state: FSMContext):
+    await state.clear()
+    await state.set_state(ReportFSM.waiting_for_cluster_file)
+    await message.answer("8 кластер · Шаг 1 из 2\nОтправь дневную выгрузку «Зарплаты» (.xlsx) по всему кластеру.")
+
+
+@dp.message(ReportFSM.waiting_for_cluster_file, F.document)
+@dp.message(ReportFSM.waiting_for_cluster_staff, F.document)
+async def upload_cluster_report(message: Message, state: FSMContext):
+    name = message.document.file_name or ""
+    if not name.lower().endswith(".xlsx"):
+        await message.answer("Нужен Excel-файл .xlsx. Отправь выгрузку ещё раз.")
+        return
+    dates = salary_period(name)
+    if dates and dates[0] != dates[1]:
+        await message.answer("Для отчёта за кластер нужна выгрузка за один день.")
+        return
+    try:
+        stream = await bot.download(message.document)
+        totals = await asyncio.to_thread(lambda: cluster_totals(pd.read_excel(stream)))
+    except ValueError as exc:
+        await message.answer(f"Не удалось собрать отчёт: {exc}")
+        return
+    except Exception:
+        await message.answer("Не удалось прочитать Excel. Проверь файл и отправь его повторно.")
+        return
+    await state.update_data(cluster_totals=totals, cluster_source=name)
+    await state.set_state(ReportFSM.waiting_for_cluster_staff)
+    await message.answer(f"Файл принят. Операторов в линии: {totals['count']}.\n\n"
+                         "Шаг 2 из 2. Введи общий штат кластера одним числом, например 161.")
+
+
+@dp.message(ReportFSM.waiting_for_cluster_file)
+async def remind_cluster_file(message: Message):
+    await message.answer("Отправь дневной Excel-файл .xlsx или вернись в главное меню.")
+
+
+@dp.message(ReportFSM.waiting_for_cluster_staff)
+async def finish_cluster_report(message: Message, state: FSMContext):
+    raw = (message.text or "").strip()
+    if not re.fullmatch(r"[0-9]{1,7}", raw) or int(raw) <= 0:
+        await message.answer("Введи положительное целое число — общий штат кластера (например 161).")
+        return
+    staff = int(raw)
+    data = await state.get_data()
+    totals = data.get("cluster_totals")
+    if not totals:
+        await state.set_state(ReportFSM.waiting_for_cluster_file)
+        await message.answer("Сначала отправь дневной Excel-файл.")
+        return
+    rows = cluster_rows(totals, staff)
+    report = "8 кластер\nШТАТ: " + str(staff) + "\n\n" + "\n".join(
+        f"{label} {number}" + (f" {pct}" if pct else "") for label, number, pct in rows)
+    try:
+        picture = await asyncio.to_thread(cluster_picture, rows, staff)
+        await message.answer_photo(BufferedInputFile(picture, filename="cluster-report.png"))
+    except Exception:
+        await message.answer("Картинка недоступна, отправляю текстовый отчёт.")
+    await message.answer(report)
+    if totals["count"] > staff:
+        await message.answer("Обрати внимание: по файлу операторов в линии больше, чем указанный штат.")
+    await state.clear()
+    await message.answer("Готово. Для следующего среза снова нажми «Отчет за кластер».",
+                         reply_markup=menu_keyboard(MENU_SECTIONS["📊 Срезы и отчёты"] + [[BACK_TO_MENU]]))
 
 
 @dp.message(F.document)
