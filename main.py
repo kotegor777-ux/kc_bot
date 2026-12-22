@@ -34,7 +34,37 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.filters import CommandStart, Command
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
-TARGET_TELEGRAM_GROUP_ID = -4382894214
+GROUP_CONFIG_FILE = os.environ.get("KC_GROUP_CONFIG_FILE", "publication_group.json")
+DEFAULT_TELEGRAM_GROUP_ID = -4382894214
+
+
+def load_publication_group():
+    try:
+        with open(GROUP_CONFIG_FILE, encoding="utf-8") as file:
+            group_id = int(json.load(file)["chat_id"])
+        if group_id < 0:
+            return group_id
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    try:
+        group_id = int(os.environ.get("TARGET_TELEGRAM_GROUP_ID", DEFAULT_TELEGRAM_GROUP_ID))
+        return group_id if group_id < 0 else DEFAULT_TELEGRAM_GROUP_ID
+    except ValueError:
+        return DEFAULT_TELEGRAM_GROUP_ID
+
+
+TARGET_TELEGRAM_GROUP_ID = load_publication_group()
+
+
+def save_publication_group(chat_id):
+    global TARGET_TELEGRAM_GROUP_ID
+    if chat_id >= 0:
+        raise ValueError("Нужен ID группы.")
+    temporary = GROUP_CONFIG_FILE + ".tmp"
+    with open(temporary, "w", encoding="utf-8") as file:
+        json.dump({"chat_id": chat_id}, file)
+    os.replace(temporary, GROUP_CONFIG_FILE)
+    TARGET_TELEGRAM_GROUP_ID = chat_id
 
 # Список ID администраторов и целевой группы
 ADMIN_IDS = [
@@ -58,7 +88,14 @@ class AdminPrivateOnlyMiddleware(BaseMiddleware):
         user = data.get("event_from_user")
         chat = data.get("event_chat")
 
-        if not chat or chat.type != "private":
+        if not chat:
+            return
+        if chat.type != "private":
+            # Never enable reports or other private admin actions in a group.
+            if (chat.type in ("group", "supergroup") and user and user.id in ADMIN_IDS
+                    and isinstance(event, Message)
+                    and re.fullmatch(r"/setgroup(?:@[\w]+)?(?:\s+.*)?", event.text or "", re.S)):
+                return await handler(event, data)
             return
 
         if not user or user.id not in ADMIN_IDS:
@@ -299,6 +336,58 @@ def get_edit_templates_keyboard():
             [InlineKeyboardButton(text="✏️ Сообщение 5", callback_data="tmpl_edit:5"), InlineKeyboardButton(text="✏️ Сообщение 6", callback_data="tmpl_edit:6")],
         ]
     )
+
+
+async def check_publication_group(chat_id):
+    chat = await bot.get_chat(chat_id)
+    if chat.type not in ("group", "supergroup"):
+        raise ValueError("Это не группа Telegram.")
+    me = await bot.get_me()
+    member = await bot.get_chat_member(chat_id, me.id)
+    if member.status in ("left", "kicked") or (member.status == "restricted" and not member.is_member):
+        raise ValueError("Бот не состоит в группе.")
+    permissions = member if member.status == "restricted" else getattr(chat, "permissions", None)
+    if member.status not in ("administrator", "creator") and permissions is not None:
+        if getattr(permissions, "can_send_messages", None) is False:
+            raise ValueError("Боту запрещено отправлять сообщения. Разрешите отправку сообщений.")
+        if getattr(permissions, "can_send_photos", None) is False:
+            raise ValueError("Боту запрещено отправлять фото. Разрешите отправку медиа.")
+    return chat, member
+
+
+@dp.message(Command("setgroup"))
+async def configure_publication_group(message: Message):
+    if message.chat.type not in ("group", "supergroup"):
+        me = await bot.get_me()
+        await message.answer(f"Добавьте бота в нужную рабочую группу 47 и отправьте /setgroup@{me.username} прямо там, со своего аккаунта администратора бота.")
+        return
+    try:
+        chat, member = await check_publication_group(message.chat.id)
+        save_publication_group(chat.id)
+    except (ValueError, TelegramAPIError, OSError) as exc:
+        await message.answer(f"Не удалось привязать чат: {exc}")
+        return
+    await message.answer("✅ Чат публикации отчётов 47-й группы настроен.")
+
+
+@dp.message(Command("groupcheck"))
+async def publication_group_check(message: Message):
+    try:
+        chat, member = await check_publication_group(TARGET_TELEGRAM_GROUP_ID)
+        await message.answer(f"✅ Чат найден: {chat.title or 'Группа'}\nID: {chat.id}\nСтатус бота: {member.status}\nПо доступным правам отправка разрешена.")
+    except (ValueError, TelegramAPIError) as exc:
+        await message.answer(f"❌ Чат {TARGET_TELEGRAM_GROUP_ID}: {exc}\n\n"
+                             "Добавьте бота в нужную группу 47, разрешите отправку сообщений и фото, "
+                             "затем откройте /setgroup в личном чате с ботом — он покажет точную команду для группы.")
+
+
+def publication_error(exc):
+    return (f"❌ Ошибка отправки в группу:\n<code>{html.escape(str(exc))}</code>\n\n"
+            f"Текущий ID: {TARGET_TELEGRAM_GROUP_ID}.\n"
+            "Проверьте доступ командой /groupcheck в личном чате с ботом. "
+            "Если чат изменился, добавьте бота в нужную группу 47 и откройте /setgroup в личном чате с ботом. "
+            "Затем повторите отправку.")
+
 
 @dp.message(F.text.in_(set(MENU_SECTIONS)))
 async def open_menu_section(message: Message, state: FSMContext):
@@ -620,16 +709,19 @@ async def callback_send_text_to_group(call: CallbackQuery):
         return
 
     try:
-        for chunk in split_text(text):
+        target = TARGET_TELEGRAM_GROUP_ID
+        chunks = split_text(text)
+        for index, chunk in enumerate(chunks):
             await bot.send_message(
-                chat_id=TARGET_TELEGRAM_GROUP_ID,
+                chat_id=target,
                 text=chunk,
                 parse_mode="HTML"
             )
-        await call.message.answer("✅ Срез по заходам успешно опубликован в группе!")
     except Exception as e:
-        error_msg = f"❌ Ошибка отправки в группу:\n<code>{html.escape(str(e))}</code>"
-        await call.message.answer(error_msg, parse_mode="HTML")
+        cached_text_posts[post_key] = "\n\n".join(chunks[index:])
+        await call.message.answer(publication_error(e), parse_mode="HTML")
+        return
+    await call.message.answer("✅ Срез по заходам успешно опубликован в группе!")
 
 # ==================== ШАБЛОНЫ И ТЕГИ ====================
 @dp.message(F.text == "⚙️ Редактировать шаблоны")
@@ -1440,8 +1532,7 @@ async def callback_send_to_group(call: CallbackQuery):
         )
     except Exception as e:
         cached_group_posts[post_key] = post_data
-        error_msg = f"❌ Ошибка отправки в группу:\n<code>{html.escape(str(e))}</code>\n\nПроверьте права бота в группе {TARGET_TELEGRAM_GROUP_ID}."
-        await call.message.answer(error_msg, parse_mode="HTML")
+        await call.message.answer(publication_error(e), parse_mode="HTML")
         return
     await call.message.answer("✅ Успешно опубликовано в группе единым сообщением под фото!")
     try:
