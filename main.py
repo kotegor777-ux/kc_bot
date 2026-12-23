@@ -344,6 +344,89 @@ def get_edit_templates_keyboard():
     )
 
 
+
+def combine_report_image(image, text, *, parse_mode=None):
+    """Render the explanatory text below the original report without truncating it."""
+    from PIL import Image, ImageDraw, ImageFont
+    from matplotlib.font_manager import findfont, FontProperties
+    if parse_mode == "HTML":
+        text = html.unescape(re.sub(r"</?(?:b|strong|i|em|u|s|code|pre|a)(?:\s[^>]*)?>", "", text, flags=re.I))
+    # The standard DejaVu font has no colour emoji; keep their meaning as readable text.
+    for symbol, replacement in {"⚠️": "Внимание:", "🔮": "Цели:", "📊": "", "✅": "✓",
+                                "🎯": "", "📞": "", "🏆": "", "🔥": "", "❤️": ""}.items():
+        text = text.replace(symbol, replacement)
+    text = text.replace("\ufe0f", "").strip()
+    if not text:
+        return image
+    with Image.open(io.BytesIO(image)) as original:
+        original = original.convert("RGBA")
+        base = Image.new("RGB", original.size, "white")
+        base.paste(original, mask=original.getchannel("A"))
+    # Keep wide tables sharp while giving the prose a comfortable line width.
+    width = min(2600, max(1400, base.width))
+    if base.width > width:
+        base = base.resize((width, max(1, round(base.height * width / base.width))), Image.Resampling.LANCZOS)
+    padding = round(width * .035)
+    size = max(28, round(width * .021))
+    font = ImageFont.truetype(findfont(FontProperties(family="DejaVu Sans")), size)
+    bold_font = ImageFont.truetype(findfont(FontProperties(family="DejaVu Sans", weight="bold")), size)
+    probe = ImageDraw.Draw(Image.new("RGB", (1, 1)))
+    line_height = round(size * 1.42)
+    max_width = width - 2 * padding
+    lines = []
+    for index, paragraph in enumerate(text.splitlines()):
+        f = bold_font if index == 0 else font
+        if not paragraph.strip():
+            lines.append(("", f))
+            continue
+        line = ""
+        for word in paragraph.split():
+            candidate = (line + " " + word).strip()
+            if probe.textlength(candidate, font=f) <= max_width:
+                line = candidate
+                continue
+            if line:
+                lines.append((line, f))
+            line = ""
+            # Long unbroken strings are wrapped by character rather than clipped.
+            for ch in word:
+                if line and probe.textlength(line + ch, font=f) > max_width:
+                    lines.append((line, f))
+                    line = ch
+                else:
+                    line += ch
+        if line:
+            lines.append((line, f))
+    height = base.height + padding * 2 + line_height * len(lines) + 10
+    canvas = Image.new("RGB", (width, height), "white")
+    canvas.paste(base, ((width - base.width) // 2, 0))
+    draw = ImageDraw.Draw(canvas)
+    y = base.height + padding
+    draw.line((padding, base.height + padding // 2, width - padding, base.height + padding // 2), fill="#d0d5dd", width=2)
+    for line, f in lines:
+        draw.text((padding, y), line, font=f, fill="#17212b")
+        y += line_height
+    result = io.BytesIO()
+    canvas.save(result, "PNG", optimize=True)
+    return result.getvalue()
+
+
+async def answer_report_card(message, image, text, *, filename="report.png", parse_mode=None, reply_markup=None):
+    # The entire static report is one image. If Telegram cannot accept its
+    # dimensions as a photo, send the same image as a document, not a text fragment.
+    from PIL import Image
+    merged = await asyncio.to_thread(combine_report_image, image, text, parse_mode=parse_mode)
+    with Image.open(io.BytesIO(merged)) as picture:
+        w, h = picture.size
+    name = filename.rsplit(".", 1)[0] + ".png"
+    if w + h <= 10000 and max(w, h) <= 20 * min(w, h) and len(merged) <= 10_000_000:
+        try:
+            return await message.answer_photo(BufferedInputFile(merged, filename=name), reply_markup=reply_markup)
+        except TelegramAPIError:
+            pass
+    return await message.answer_document(BufferedInputFile(merged, filename=name), reply_markup=reply_markup)
+
+
 async def check_publication_group(chat_id):
     chat = await bot.get_chat(chat_id)
     if chat.type not in ("group", "supergroup"):
@@ -1379,18 +1462,12 @@ async def process_report(message: Message, state: FSMContext, session: dict):
             )
         else:
             admin_report_text = generate_admin_text(df_all, shtat, smena, gp_avg_text, real_avg_usp, real_avg_dozvon, target_group)
-            for chunk in split_text(admin_report_text):
-                await message.answer(chunk, parse_mode="HTML")
-
-            await message.answer_photo(
-                photo=BufferedInputFile(image_data, filename="admin_slice.png"),
-                caption=f"Срез для админки (Группа {target_group})",
-            )
             if admin_check_time is not None:
                 alert = admin_inactivity_alert(df_target_full, admin_check_time)
                 if alert:
-                    for chunk in split_text(alert):
-                        await message.answer(chunk, parse_mode="HTML")
+                    admin_report_text += "\n\n" + alert
+            await answer_report_card(message, image_data, admin_report_text,
+                                     filename="admin_slice.png", parse_mode="HTML")
 
     await state.clear()
 
@@ -2064,16 +2141,12 @@ async def process_comparative_report(message: Message, df: pd.DataFrame, is_week
                     place = 1 + int(valid.gt(value).sum())
                     lines.append(f"{place} из {len(valid)} {label}")
             caption += "\n\n" + "\n".join(lines)
-    await message.answer_photo(
-        photo=BufferedInputFile(image, filename="comp.jpg"),
-        caption=caption,
-    )
     if focus_period:
         item = focus_data.get(message.chat.id, {}).get((focus_period, "comp"))
         if item:
             focus_data[message.chat.id][(focus_period, "comp")] = (item[0], item[1], image)
-            for chunk in split_text(item[1]):
-                await message.answer(chunk)
+            caption += "\n\n" + item[1]
+    await answer_report_card(message, image, caption, filename="comp.png")
 
 focus_data = {}
 rating_files = {}
@@ -2270,14 +2343,15 @@ def rating_focus(frame, period, source, plan_source=None):
 
 
 async def send_rating_summary(message, ranking, source):
-    await message.answer(f"{source}\n\n{summary(ranking, '47')}")
+    report = f"{source}\n\n{summary(ranking, '47')}"
     categories = counts(ranking, "47")
     if not sum(categories):
+        await message.answer(report)
         return
     chart = rating_chart("47 группа · категории", [
         (f"Категория {number}", count) for number, count in enumerate(categories, 1)
     ])
-    await message.answer_photo(BufferedInputFile(chart, filename="rating-categories.png"))
+    await answer_report_card(message, chart, report, filename="rating-categories.png")
 
 
 @dp.message(F.text == "Рейтинг 8 кластер")
@@ -2415,10 +2489,11 @@ async def show_kpi(call: CallbackQuery, state: FSMContext):
             if image:
                 await call.message.answer_photo(BufferedInputFile(image, filename="rating-chart.png"))
         return
-    for chunk in split_text(report):
-        await call.message.answer(chunk)
     if chart:
-        await call.message.answer_photo(BufferedInputFile(chart, filename="kpi.png"))
+        await answer_report_card(call.message, chart, report, filename="kpi.png")
+    else:
+        for chunk in split_text(report):
+            await call.message.answer(chunk)
 
 
 def ordered_ratings(chat):
@@ -2614,9 +2689,10 @@ async def choose_focus(call: CallbackQuery, state: FSMContext):
             if key=="zakhod":
                 text += f"\n\n🔮 Цели до {focus_deadline(plan_source or source, period)}: удерживать общий показатель не ниже 80%, индивидуально вывести операторов ниже 75% к 80% и закрепить результат повторной проверкой звонков."
             if image:
-                await call.message.answer_photo(BufferedInputFile(image,filename=f"focus-{key}.png"))
-            for chunk in split_text(text):
-                await call.message.answer(chunk)
+                await answer_report_card(call.message, image, text, filename=f"focus-{key}.png")
+            else:
+                for chunk in split_text(text):
+                    await call.message.answer(chunk)
         return
     await state.set_state(ReportFSM.waiting_for_focus_file)
     await state.update_data(focus_kind=kind, focus_period=period)
@@ -2713,9 +2789,7 @@ async def upload_focus(message: Message, state: FSMContext):
                 image, text = rating_focus(frame, period, source, plan_source)
             else:
                 image, text = (focus_zakhod if kind == "zakhod" else slice_image)(frame, period, source)
-            await message.answer_photo(BufferedInputFile(image, filename=f"{kind}.png"))
-            for chunk in split_text(text):
-                await message.answer(chunk)
+            await answer_report_card(message, image, text, filename=f"{kind}.png")
             focus_data.setdefault(message.chat.id, {})[(period, kind)] = (source, text, image, frame if kind == "rating" else None)
             if period == "Месяц" and kind == "slice":
                 try:
@@ -2898,12 +2972,12 @@ async def finish_cluster_report(message: Message, state: FSMContext):
         f"{label} {number}" + (f" {pct}" if pct else "") for label, number, pct in rows)
     try:
         picture = await asyncio.to_thread(cluster_picture, rows)
-        await message.answer_photo(BufferedInputFile(picture, filename="cluster-report.png"))
+        if totals["count"] > staff:
+            await answer_report_card(message, picture, "Обрати внимание: по файлу операторов в линии больше, чем указанный штат.", filename="cluster-report.png")
+        else:
+            await message.answer_photo(BufferedInputFile(picture, filename="cluster-report.png"))
     except Exception:
-        await message.answer("Картинка недоступна, отправляю текстовый отчёт.")
-    await message.answer(report, parse_mode="HTML")
-    if totals["count"] > staff:
-        await message.answer("Обрати внимание: по файлу операторов в линии больше, чем указанный штат.")
+        await message.answer(report, parse_mode="HTML")
     await state.clear()
     await message.answer("Готово. Для следующего среза снова нажми «Отчет за кластер».",
                          reply_markup=menu_keyboard(MENU_SECTIONS["📊 Срезы и отчёты"] + [[BACK_TO_MENU]]))
@@ -3262,8 +3336,9 @@ async def deliver_daily_report(message, state, previous):
             await message.answer(chunk)
         for project, frame, selected in daily_compare_parts(data["daily_salary"], data["daily_comp_targets"]):
             await process_comparative_report(message, frame, False, daily_targets=selected, daily_project=project)
-        await message.answer_photo(BufferedInputFile(image, filename="first-rank.png"),
-                                   caption=f"Рост 1 ранга · {label}\nДинамика к полному месяцу {month}, в процентных пунктах.\nПервый ранг: категория от 1 до 1,5 включительно.")
+        await answer_report_card(message, image,
+                                 f"Динамика к полному месяцу {month}, в процентных пунктах.\nПервый ранг: категория от 1 до 1,5 включительно.",
+                                 filename="first-rank.png")
     except (ValueError, KeyError, OSError, TelegramAPIError) as exc:
         await message.answer(f"Не удалось завершить отправку отчёта: {exc}. Можно повторить сбор.")
         return
