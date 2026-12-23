@@ -345,86 +345,67 @@ def get_edit_templates_keyboard():
 
 
 
-def combine_report_image(image, text, *, parse_mode=None):
-    """Render the explanatory text below the original report without truncating it."""
-    from PIL import Image, ImageDraw, ImageFont
-    from matplotlib.font_manager import findfont, FontProperties
-    if parse_mode == "HTML":
-        text = html.unescape(re.sub(r"</?(?:b|strong|i|em|u|s|code|pre|a)(?:\s[^>]*)?>", "", text, flags=re.I))
-    # The standard DejaVu font has no colour emoji; keep their meaning as readable text.
-    for symbol, replacement in {"⚠️": "Внимание:", "🔮": "Цели:", "📊": "", "✅": "✓",
-                                "🎯": "", "📞": "", "🏆": "", "🔥": "", "❤️": ""}.items():
-        text = text.replace(symbol, replacement)
-    text = text.replace("\ufe0f", "").strip()
-    if not text:
-        return image
-    with Image.open(io.BytesIO(image)) as original:
-        original = original.convert("RGBA")
-        base = Image.new("RGB", original.size, "white")
-        base.paste(original, mask=original.getchannel("A"))
-    # Keep wide tables sharp while giving the prose a comfortable line width.
-    width = min(2600, max(1400, base.width))
-    if base.width > width:
-        base = base.resize((width, max(1, round(base.height * width / base.width))), Image.Resampling.LANCZOS)
-    padding = round(width * .035)
-    size = max(28, round(width * .021))
-    font = ImageFont.truetype(findfont(FontProperties(family="DejaVu Sans")), size)
-    bold_font = ImageFont.truetype(findfont(FontProperties(family="DejaVu Sans", weight="bold")), size)
-    probe = ImageDraw.Draw(Image.new("RGB", (1, 1)))
-    line_height = round(size * 1.42)
-    max_width = width - 2 * padding
-    lines = []
-    for index, paragraph in enumerate(text.splitlines()):
-        f = bold_font if index == 0 else font
-        if not paragraph.strip():
-            lines.append(("", f))
-            continue
-        line = ""
-        for word in paragraph.split():
-            candidate = (line + " " + word).strip()
-            if probe.textlength(candidate, font=f) <= max_width:
-                line = candidate
-                continue
-            if line:
-                lines.append((line, f))
-            line = ""
-            # Long unbroken strings are wrapped by character rather than clipped.
-            for ch in word:
-                if line and probe.textlength(line + ch, font=f) > max_width:
-                    lines.append((line, f))
-                    line = ch
-                else:
-                    line += ch
-        if line:
-            lines.append((line, f))
-    height = base.height + padding * 2 + line_height * len(lines) + 10
-    canvas = Image.new("RGB", (width, height), "white")
-    canvas.paste(base, ((width - base.width) // 2, 0))
-    draw = ImageDraw.Draw(canvas)
-    y = base.height + padding
-    draw.line((padding, base.height + padding // 2, width - padding, base.height + padding // 2), fill="#d0d5dd", width=2)
-    for line, f in lines:
-        draw.text((padding, y), line, font=f, fill="#17212b")
-        y += line_height
-    result = io.BytesIO()
-    canvas.save(result, "PNG", optimize=True)
-    return result.getvalue()
+
+def report_caption_parts(text, parse_mode=None):
+    """Telegram captions have a 1024-character limit; never lose overflow."""
+    def size(value):
+        return len(value.encode("utf-16-le")) // 2
+
+    plain = (html.unescape(re.sub(r"</?(?:b|strong|i|em|u|s|code|pre|a)(?:\s[^>]*)?>", "", text, flags=re.I))
+             if parse_mode == "HTML" else text)
+    if size(plain) <= 1024:
+        return text, parse_mode, []
+    # Long reports use plain text so that no HTML tag is cut between messages.
+    remaining = plain.strip()
+    parts = []
+    limit = 1024
+    while remaining:
+        if size(remaining) <= limit:
+            parts.append(remaining)
+            break
+        end = 0
+        used = 0
+        for ch in remaining:
+            units = size(ch)
+            if used + units > limit:
+                break
+            used += units
+            end += 1
+        cut = remaining.rfind("\n\n", 0, end + 1)
+        if cut < max(1, end // 2):
+            cut = remaining.rfind("\n", 0, end + 1)
+        if cut < max(1, end // 2):
+            cut = remaining.rfind(" ", 0, end + 1)
+        if cut < 1:
+            cut = end
+        parts.append(remaining[:cut].rstrip())
+        remaining = remaining[cut:].lstrip()
+        limit = 4000
+    return parts[0], None, parts[1:]
 
 
 async def answer_report_card(message, image, text, *, filename="report.png", parse_mode=None, reply_markup=None):
-    # The entire static report is one image. If Telegram cannot accept its
-    # dimensions as a photo, send the same image as a document, not a text fragment.
+    # Keep the original table unchanged. Text is a native Telegram caption,
+    # selectable and copied/forwarded together with the photo.
     from PIL import Image
-    merged = await asyncio.to_thread(combine_report_image, image, text, parse_mode=parse_mode)
-    with Image.open(io.BytesIO(merged)) as picture:
+    from aiogram.exceptions import TelegramBadRequest
+    caption, mode, overflow = report_caption_parts(text, parse_mode)
+    with Image.open(io.BytesIO(image)) as picture:
         w, h = picture.size
-    name = filename.rsplit(".", 1)[0] + ".png"
-    if w + h <= 10000 and max(w, h) <= 20 * min(w, h) and len(merged) <= 10_000_000:
+        extension = ".jpg" if picture.format == "JPEG" else ".png" if picture.format == "PNG" else ""
+    name = filename.rsplit(".", 1)[0] + extension if extension else filename
+    kwargs = {"caption": caption, "parse_mode": mode, "reply_markup": reply_markup}
+    result = None
+    if w + h <= 10000 and max(w, h) <= 20 * min(w, h) and len(image) <= 10_000_000:
         try:
-            return await message.answer_photo(BufferedInputFile(merged, filename=name), reply_markup=reply_markup)
-        except TelegramAPIError:
+            result = await message.answer_photo(BufferedInputFile(image, filename=name), **kwargs)
+        except TelegramBadRequest:
             pass
-    return await message.answer_document(BufferedInputFile(merged, filename=name), reply_markup=reply_markup)
+    if result is None:
+        result = await message.answer_document(BufferedInputFile(image, filename=name), **kwargs)
+    for part in overflow:
+        await message.answer(part, parse_mode=None)
+    return result
 
 
 async def check_publication_group(chat_id):
@@ -2973,9 +2954,8 @@ async def finish_cluster_report(message: Message, state: FSMContext):
     try:
         picture = await asyncio.to_thread(cluster_picture, rows)
         if totals["count"] > staff:
-            await answer_report_card(message, picture, "Обрати внимание: по файлу операторов в линии больше, чем указанный штат.", filename="cluster-report.png")
-        else:
-            await message.answer_photo(BufferedInputFile(picture, filename="cluster-report.png"))
+            report += "\n\nОбрати внимание: по файлу операторов в линии больше, чем указанный штат."
+        await answer_report_card(message, picture, report, filename="cluster-report.png", parse_mode="HTML")
     except Exception:
         await message.answer(report, parse_mode="HTML")
     await state.clear()
