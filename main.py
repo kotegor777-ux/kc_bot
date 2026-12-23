@@ -173,7 +173,7 @@ MENU_SECTIONS = {
     "📊 Срезы и отчёты": [
         ["Срез для группы", "Срез для админки"], ["Срез для наставников", "Заход %"],
         ["Отчет в группу неделя", "Результаты за месяц"],
-        ["Отчет за кластер"],
+        ["Отчет за кластер", "Собрать дневной отчет"],
     ],
     "👥 Операторы и рейтинг": [["Анализ операторов", "Рейтинг 8 кластер"], ["Фокусировка"]],
     "📈 Сравнения": [["Сравнительный по ГП", "Сравнительный по ГП неделя"], ["Сравнить ЗП 1 и 2.0"]],
@@ -218,6 +218,12 @@ class ReportFSM(StatesGroup):
     waiting_for_focus_file = State()
     waiting_for_cluster_file = State()
     waiting_for_cluster_staff = State()
+    daily_entries_file = State()
+    daily_entries_groups = State()
+    daily_salary_file = State()
+    daily_comp_groups = State()
+    daily_rank_file = State()
+    daily_previous_file = State()
 
 user_sessions = {}
 recent_files = {}
@@ -1850,7 +1856,7 @@ def render_dataframe_to_image(df_original, gp_avg=0.0, real_avg_usp=None, real_a
     plt.close()
     return buf
 
-async def process_comparative_report(message: Message, df: pd.DataFrame, is_weekly: bool, *, focus_period=None, source=None):
+async def process_comparative_report(message: Message, df: pd.DataFrame, is_weekly: bool, *, focus_period=None, source=None, daily_targets=None, daily_project=None):
     df.columns = [str(c).strip() for c in df.columns]
     rename_dict = {}
     for col in df.columns:
@@ -1876,13 +1882,13 @@ async def process_comparative_report(message: Message, df: pd.DataFrame, is_week
     df["Успешные_num"] = clean_num("Успешные")
     df["Всего_num"] = clean_num("Всего")
     df["Недозвон_num"] = clean_num("Недозвон")
-    df["Некор_num"] = clean_num("Некоректные") if focus_period else (clean_num("Некорректные") if "Некорректные" in df.columns else clean_num("Некор"))
+    df["Некор_num"] = clean_num("Некоректные") if (focus_period or daily_targets is not None) else (clean_num("Некорректные") if "Некорректные" in df.columns else clean_num("Некор"))
     df["Смен_num"] = clean_num("Смен")
     df["ЗП_num"] = clean_num("ЗП")
     df["У_раб_места_num"] = clean_num("% у рабочего места")
     df["У_раб_места_num"] = df["% у рабочего места"].apply(percent_value)
 
-    if not is_weekly:
+    if not is_weekly and daily_targets is None:
         df["Смен_num"] = 1
     grouped = df.groupby("Группа").agg(
         Смен=("Смен_num", "sum"),
@@ -2039,9 +2045,28 @@ async def process_comparative_report(message: Message, df: pd.DataFrame, is_week
     buf.seek(0)
     plt.close()
     image = buf.read()
+    caption = f"Сравнение по ГП · {focus_period}" if focus_period else f"Сравнительный {'(Неделя)' if is_weekly else '(День)'}"
+    if daily_targets is not None:
+        caption = "Сравнительная по ГП " + str(daily_project)
+        if len(grouped) < 2:
+            caption += "\n⚠️ В файле только одна группа этого направления; сравнение неполное."
+        for group in daily_targets:
+            item = grouped[grouped["Группа"].eq(group)]
+            if item.empty:
+                continue
+            lines = [f"{group} группа"]
+            for field, label in (("CR%", "по конверсии"), ("Продуктивное_сек_оп", "по продуктивному")):
+                valid = grouped[field].dropna()
+                value = item.iloc[0][field]
+                if pd.isna(value):
+                    lines.append(f"Нет данных {label}")
+                else:
+                    place = 1 + int(valid.gt(value).sum())
+                    lines.append(f"{place} из {len(valid)} {label}")
+            caption += "\n\n" + "\n".join(lines)
     await message.answer_photo(
         photo=BufferedInputFile(image, filename="comp.jpg"),
-        caption=f"Сравнение по ГП · {focus_period}" if focus_period else f"Сравнительный {'(Неделя)' if is_weekly else '(День)'}",
+        caption=caption,
     )
     if focus_period:
         item = focus_data.get(message.chat.id, {}).get((focus_period, "comp"))
@@ -2881,6 +2906,375 @@ async def finish_cluster_report(message: Message, state: FSMContext):
         await message.answer("Обрати внимание: по файлу операторов в линии больше, чем указанный штат.")
     await state.clear()
     await message.answer("Готово. Для следующего среза снова нажми «Отчет за кластер».",
+                         reply_markup=menu_keyboard(MENU_SECTIONS["📊 Срезы и отчёты"] + [[BACK_TO_MENU]]))
+
+
+
+# ==================== СБОР ДНЕВНОГО ОТЧЁТА ====================
+DAILY_RANK_GROUPS = ("29", "47", "17")
+DAILY_RANK_BASELINE_FILE = os.environ.get("KC_RANK_BASELINE_FILE", "daily_rank_baselines.json")
+# Итоги полного ноября из предоставленной таблицы фокусировки.
+DAILY_RANK_INITIAL = {"2026-11": {"29": [344852, 161468], "47": [229309, 99758], "17": [334470, 93630]}}
+
+
+def daily_group_selection(raw, available):
+    parts = re.split(r"[,;\s]+", (raw or "").strip())
+    groups = list(dict.fromkeys(parts))
+    if not groups or any(x not in available for x in groups):
+        raise ValueError("Введите номера доступных групп через пробел или запятую.")
+    return groups
+
+
+def daily_group_list(groups):
+    return ", ".join(sorted(groups, key=int))
+
+
+def daily_entries_summaries(frame):
+    groups, _, _ = generate_zakhod_report_text(frame, "", focus=True)
+    valid = [g for g in groups if g["group_num"].isdigit() and g["eval_calls"] > 0]
+    if not valid:
+        raise ValueError("Нет оценённых звонков по группам.")
+    for g in valid:
+        if g["zakhod"] < 0 or g["zakhod"] > g["eval_calls"] or g["eval_calls"] > g["calls"]:
+            raise ValueError(f"Некорректное количество звонков в группе {g['group_num']}.")
+    return valid
+
+
+def daily_project_name(label):
+    return re.sub(r"\s*\([^)]*\)\s*$", "", re.sub(r"^\s*\d+\.\s*", "", str(label))).strip()
+
+
+def daily_project_map(frame):
+    data = frame.assign(_daily_group=group_numbers(frame), _daily_project=frame["Группа"].map(daily_project_name))
+    data = data[data["_daily_group"].notna() & data["_daily_project"].ne("")]
+    result = {}
+    for group, part in data.groupby("_daily_group"):
+        projects = list(dict.fromkeys(part["_daily_project"]))
+        if len(projects) == 1:
+            result[group] = projects[0]
+    return result
+
+
+def daily_entries_text(summaries, selected, project_map):
+    # Заходы агрегированы по группе; если в дневном файле её нет, берём карту ГП из настроек.
+    mapping = {**CONFIG["groups"], **project_map}
+    unknown = [g for g in selected if not mapping.get(g)]
+    if unknown:
+        raise ValueError("Не определена ГП: " + ", ".join(unknown))
+    projects = list(dict.fromkeys(mapping[g] for g in selected))
+    blocks = []
+    icons = ["🥇", "🥈", "🥉", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣", "🔟"]
+    for project in projects:
+        members = sorted((g for g in summaries if mapping.get(g["group_num"]) == project),
+                         key=lambda item: (-item["pct"], int(item["group_num"])))
+        lines = [f"Заходы {project}:"]
+        if len(members) < 2:
+            lines.append("⚠️ В выгрузке только одна группа этого направления; полный рейтинг недоступен.")
+        for i, g in enumerate(members, 1):
+            icon = icons[i-1] if i <= len(icons) else f"{i}."
+            lead = f" ({g['lead']})" if g["lead"] else ""
+            lines.append(f"{icon} {i} место — {g['group_num']} группа{lead}\n"
+                         f"🎯 Заходы: {fmt_pct_comma(g['pct'])} ({fmt_int_space(g['zakhod'])} из "
+                         f"{fmt_int_space(g['eval_calls'])} оц.) | 📞 Звонков: {fmt_int_space(g['calls'])}")
+        blocks.append("\n\n".join(lines))
+    return "\n\n\n".join(blocks)
+
+
+def daily_compare_parts(frame, selected):
+    projects = frame["Группа"].map(daily_project_name)
+    groups = group_numbers(frame)
+    wanted = list(dict.fromkeys(projects.loc[groups.isin(selected)]))
+    return [(project, frame.loc[projects.eq(project)].copy(),
+             [g for g in selected if g in set(groups.loc[projects.eq(project)])])
+            for project in wanted]
+
+
+def daily_rank_snapshot(frame):
+    frame = frame.copy()
+    frame.columns = frame.columns.astype(str).str.strip()
+    rank_col = next((name for name in ("Категория 1-4", "Категория 1–4", "Ранг", "Категория") if name in frame), None)
+    if not rank_col or not {"ID", "ФИО", "Ответственный", "Всего"}.issubset(frame):
+        raise ValueError("Нужна месячная выгрузка «Зарплаты» с ID, ФИО, Ответственный, Всего и столбцом «Категория 1-4» (ранг).")
+    ids = pd.to_numeric(frame["ID"], errors="coerce")
+    frame = frame.loc[ids.gt(0) & frame["ФИО"].notna() &
+                      ~frame["ФИО"].astype(str).str.match(r"^\s*(итого|всего|среднее)\b", case=False)].copy()
+    frame["_group"] = group_numbers(frame)
+    frame = frame[frame["_group"].isin(DAILY_RANK_GROUPS)].copy()
+    if frame.empty or frame["ID"].duplicated().any():
+        raise ValueError("Нет операторов кластера или повторяются ID. Нужна единая выгрузка за период.")
+    def numeric(series):
+        return pd.to_numeric(series.astype(str).str.replace(r"\s+", "", regex=True)
+                             .str.replace(",", ".", regex=False), errors="coerce")
+    calls = numeric(frame["Всего"])
+    rank = numeric(frame[rank_col])
+    if calls.isna().any() or any(not math.isfinite(x) or x < 0 or x % 1 for x in calls):
+        raise ValueError("Некорректные значения в столбце «Всего».")
+    if (calls.gt(0) & (rank.isna() | rank.lt(1) | ~rank.map(math.isfinite))).any():
+        raise ValueError("Есть звонки без корректного ранга. Проверьте столбец «Категория 1-4».")
+    frame["_calls"] = calls
+    frame["_first_calls"] = calls.where(rank.between(1, 1.5, inclusive="both"), 0)
+    result = {}
+    for group in DAILY_RANK_GROUPS:
+        part = frame[frame["_group"].eq(group)]
+        if part.empty:
+            raise ValueError(f"В месячной выгрузке отсутствует группа {group}. Нужны 29, 47 и 17.")
+        result[group] = [int(part["_calls"].sum()), int(part["_first_calls"].sum())]
+    return result
+
+
+def daily_rank_period(name, kind, day):
+    dates = salary_period(name)
+    if not dates:
+        raise ValueError("В названии файла должны быть две даты периода, как в стандартной выгрузке «Зарплаты».")
+    start, end = [datetime.fromisoformat(x).date() for x in dates]
+    if kind == "day" and start != end:
+        raise ValueError("Нужен срез за один день.")
+    if kind == "current" and (start != day.replace(day=1) or not start <= end <= day):
+        raise ValueError("Нужна выгрузка с первого числа месяца по дату дневного отчёта включительно (или более ранний срез этого месяца).")
+    if kind == "previous":
+        last = day.replace(day=1) - timedelta(days=1)
+        if start != last.replace(day=1) or end != last:
+            raise ValueError("Нужна выгрузка за весь предыдущий календарный месяц.")
+    return start, end
+
+
+def daily_rank_baselines():
+    data = dict(DAILY_RANK_INITIAL)
+    try:
+        with open(DAILY_RANK_BASELINE_FILE, encoding="utf-8") as file:
+            saved = json.load(file)
+        if isinstance(saved, dict):
+            for month, snapshot in saved.items():
+                if (isinstance(snapshot, dict) and all(
+                    isinstance(snapshot.get(g), list) and len(snapshot[g]) == 2 and
+                    all(isinstance(n, int) for n in snapshot[g]) and 0 <= snapshot[g][1] <= snapshot[g][0]
+                    for g in DAILY_RANK_GROUPS)):
+                    data[month] = snapshot
+    except (OSError, ValueError, TypeError):
+        pass
+    return data
+
+
+def daily_save_rank_baseline(month, snapshot):
+    data = daily_rank_baselines()
+    data[month] = snapshot
+    tmp = DAILY_RANK_BASELINE_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as file:
+        json.dump(data, file, ensure_ascii=False)
+    os.replace(tmp, DAILY_RANK_BASELINE_FILE)
+
+
+def daily_rank_rows(current, previous):
+    rows = []
+    def item(name, now, old):
+        total, first = now
+        pct = first / total * 100 if total else None
+        old_pct = old[1] / old[0] * 100 if old[0] else None
+        delta = pct - old_pct if pct is not None and old_pct is not None else None
+        return name, total, first, pct, delta
+    for g in DAILY_RANK_GROUPS:
+        rows.append(item(g, current[g], previous[g]))
+    sums = lambda data: [sum(data[g][i] for g in DAILY_RANK_GROUPS) for i in range(2)]
+    rows.append(item("Кластер", sums(current), sums(previous)))
+    return rows
+
+
+def daily_rank_picture(rows, label, previous_month):
+    from matplotlib.figure import Figure
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    fig = Figure(figsize=(10.5, 3.4), dpi=160, facecolor="white")
+    FigureCanvasAgg(fig)
+    ax = fig.add_axes([.025,.07,.95,.81])
+    ax.axis("off")
+    fig.text(.5,.93,f"Рост 1 ранга · {label}",ha="center",va="center",fontsize=15,fontweight="bold")
+    cells = [[g, fmt_int_space(total), fmt_int_space(first), fmt_pct_comma(pct) if pct is not None else "—",
+              (f"{delta:+.2f}".replace(".", ",") + " п. п.") if delta is not None else "—"]
+             for g,total,first,pct,delta in rows]
+    table = ax.table(cellText=cells,colLabels=["Группа","Всего звонков","Звонков\nв 1 ранге","% 1 ранга",f"Динамика к\n{previous_month}"],
+                     cellLoc="center",colWidths=[.15,.22,.22,.18,.23],bbox=[0,0,1,1])
+    table.auto_set_font_size(False)
+    table.set_fontsize(12)
+    for (r,c),cell in table.get_celld().items():
+        cell.set_edgecolor("#202020")
+        cell.set_linewidth(1.0)
+        if r==0:
+            cell.set_facecolor("#ffefb8" if c==4 else "#fff2cc")
+            cell.set_text_props(weight="bold")
+        elif r==len(rows):
+            cell.set_facecolor("#d0def5")
+            cell.set_text_props(weight="bold")
+        elif c==0:
+            cell.set_facecolor("#d0def5")
+            cell.set_text_props(weight="bold")
+        if r>0 and c==4 and rows[r-1][4] is not None:
+            v=rows[r-1][4]
+            cell.set_text_props(color="#237343" if v>0 else "#b82929" if v<0 else "#222222",weight="bold")
+    out = io.BytesIO()
+    fig.savefig(out,format="png",dpi=160,pad_inches=.15)
+    return out.getvalue()
+
+
+async def daily_read_excel(message):
+    if not (message.document.file_name or "").lower().endswith(".xlsx"):
+        raise ValueError("Пришлите Excel-файл .xlsx.")
+    stream = await bot.download(message.document)
+    return await asyncio.to_thread(pd.read_excel, stream)
+
+
+@dp.message(F.text == "Собрать дневной отчет")
+async def start_daily_report(message: Message, state: FSMContext):
+    await state.clear()
+    await state.set_state(ReportFSM.daily_entries_file)
+    await message.answer("Дневной отчёт · 1/4\nПришлите Excel «Заходы» за нужный отчётный период по всем группам прозвона.")
+
+
+@dp.message(ReportFSM.daily_entries_file, F.document)
+async def upload_daily_entries(message: Message, state: FSMContext):
+    try:
+        frame = await daily_read_excel(message)
+        summary = await asyncio.to_thread(daily_entries_summaries, frame)
+    except (ValueError, KeyError, OSError, BadZipFile, TelegramAPIError) as exc:
+        await message.answer(f"Не удалось прочитать заходы: {exc}")
+        return
+    await state.update_data(daily_entries=summary)
+    await state.set_state(ReportFSM.daily_entries_groups)
+    await message.answer("Какие группы нужны по заходам? Например: 29 17 47.\n"
+                         "Бот выведет рейтинг всех групп их направлений из файла.\n"
+                         "Доступны: " + daily_group_list([g["group_num"] for g in summary]))
+
+
+@dp.message(ReportFSM.daily_entries_groups, F.text)
+async def select_daily_entries(message: Message, state: FSMContext):
+    data = await state.get_data()
+    try:
+        selected = daily_group_selection(message.text, {g["group_num"] for g in data["daily_entries"]})
+    except ValueError as exc:
+        await message.answer(str(exc))
+        return
+    await state.update_data(daily_entries_targets=selected)
+    await state.set_state(ReportFSM.daily_salary_file)
+    await message.answer("2/4 · Пришлите «Зарплаты» за один день по всем группам нужных ГП для сравнительных таблиц.")
+
+
+@dp.message(ReportFSM.daily_salary_file, F.document)
+async def upload_daily_salary(message: Message, state: FSMContext):
+    try:
+        _, day = daily_rank_period(message.document.file_name, "day", None)
+        frame = await daily_read_excel(message)
+        frame = prepare_salary(frame)
+        if not {"Группа", "За период"}.issubset(frame):
+            raise ValueError("Не хватает столбцов «Группа» и «За период».")
+        shifts = pd.to_numeric(frame["Смен"], errors="coerce")
+        if shifts.isna().any() or shifts.gt(1).any() or shifts.lt(0).any():
+            raise ValueError("В дневном срезе должны быть только смены за один день.")
+        frame = frame.loc[shifts.gt(0) & group_numbers(frame).notna() & frame["Группа"].notna()].copy()
+        if frame.empty:
+            raise ValueError("Нет строк с отработанными сменами.")
+        data = await state.get_data()
+        entries_text = daily_entries_text(data["daily_entries"], data["daily_entries_targets"], daily_project_map(frame))
+    except (ValueError, KeyError, OSError, BadZipFile, TelegramAPIError) as exc:
+        await message.answer(f"Не удалось прочитать дневной срез: {exc}")
+        return
+    await state.update_data(daily_salary=frame, daily_day=day.isoformat(), daily_entries_text=entries_text)
+    await state.set_state(ReportFSM.daily_comp_groups)
+    await message.answer("Какие группы вывести в сравнительных по ГП? Например: 47 или 17 29 47. "
+                         "В каждой таблице будут все группы этого направления из файла.\n"
+                         "Доступны: " + daily_group_list(set(group_numbers(frame))))
+
+
+@dp.message(ReportFSM.daily_comp_groups, F.text)
+async def select_daily_comparisons(message: Message, state: FSMContext):
+    data = await state.get_data()
+    try:
+        selected = daily_group_selection(message.text, set(group_numbers(data["daily_salary"])))
+    except ValueError as exc:
+        await message.answer(str(exc))
+        return
+    await state.update_data(daily_comp_targets=selected)
+    await state.set_state(ReportFSM.daily_rank_file)
+    await message.answer("3/4 · Пришлите «Зарплаты» с 1-го числа текущего месяца по дату отчёта. "
+                         "Нужны группы 29, 47 и 17 и поле «Категория 1-4» для доли звонков первого ранга.")
+
+
+@dp.message(ReportFSM.daily_rank_file, F.document)
+async def upload_daily_current_rank(message: Message, state: FSMContext):
+    data = await state.get_data()
+    day = datetime.fromisoformat(data["daily_day"]).date()
+    try:
+        start, end = daily_rank_period(message.document.file_name, "current", day)
+        frame = await daily_read_excel(message)
+        current = await asyncio.to_thread(daily_rank_snapshot, frame)
+    except (ValueError, KeyError, OSError, BadZipFile, TelegramAPIError) as exc:
+        await message.answer(f"Не удалось рассчитать первый ранг: {exc}")
+        return
+    previous_month = (day.replace(day=1) - timedelta(days=1)).strftime("%Y-%m")
+    await state.update_data(daily_rank_current=current, daily_rank_label=f"{start:%d.%m}–{end:%d.%m}",
+                            daily_rank_end=end.isoformat(), daily_previous_month=previous_month)
+    await state.set_state(ReportFSM.daily_previous_file)
+    previous = daily_rank_baselines().get(previous_month)
+    if previous:
+        await message.answer(f"4/4 · Итоги за {previous_month} уже сохранены. Можно использовать их или прислать обновлённый Excel за весь прошлый месяц.",
+                             reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+                                 text="✅ Собрать с сохранённым месяцем", callback_data="daily_rank_saved")]]))
+    else:
+        await message.answer(f"4/4 · Пришлите «Зарплаты» за весь прошлый месяц ({previous_month}). "
+                             "Бот запомнит только групповые суммы для следующих отчётов.")
+
+
+@dp.callback_query(ReportFSM.daily_previous_file, F.data == "daily_rank_saved")
+async def daily_use_previous(call: CallbackQuery, state: FSMContext):
+    await call.answer()
+    data = await state.get_data()
+    previous = daily_rank_baselines().get(data["daily_previous_month"])
+    if previous is None:
+        await call.message.answer("Пока нет сохранённых данных. Пришлите файл за прошлый месяц.")
+        return
+    await deliver_daily_report(call.message, state, previous)
+
+
+@dp.message(ReportFSM.daily_previous_file, F.document)
+async def upload_daily_previous_rank(message: Message, state: FSMContext):
+    data = await state.get_data()
+    day = datetime.fromisoformat(data["daily_day"]).date()
+    try:
+        daily_rank_period(message.document.file_name, "previous", day)
+        frame = await daily_read_excel(message)
+        previous = await asyncio.to_thread(daily_rank_snapshot, frame)
+    except (ValueError, KeyError, OSError, BadZipFile, TelegramAPIError) as exc:
+        await message.answer(f"Не удалось рассчитать прошлый месяц: {exc}")
+        return
+    try:
+        daily_save_rank_baseline(data["daily_previous_month"], previous)
+    except OSError:
+        await message.answer("Не удалось сохранить прошлый месяц на диске, но отчёт будет собран.")
+    await deliver_daily_report(message, state, previous)
+
+
+async def deliver_daily_report(message, state, previous):
+    data = await state.get_data()
+    current = data["daily_rank_current"]
+    label = data["daily_rank_label"]
+    month = data["daily_previous_month"]
+    rows = daily_rank_rows(current, previous)
+    image = await asyncio.to_thread(daily_rank_picture, rows, label, month)
+    try:
+        for chunk in split_text(data["daily_entries_text"]):
+            await message.answer(chunk)
+        for project, frame, selected in daily_compare_parts(data["daily_salary"], data["daily_comp_targets"]):
+            await process_comparative_report(message, frame, False, daily_targets=selected, daily_project=project)
+        await message.answer_photo(BufferedInputFile(image, filename="first-rank.png"),
+                                   caption=f"Рост 1 ранга · {label}\nДинамика к полному месяцу {month}, в процентных пунктах.\nПервый ранг: категория от 1 до 1,5 включительно.")
+    except (ValueError, KeyError, OSError, TelegramAPIError) as exc:
+        await message.answer(f"Не удалось завершить отправку отчёта: {exc}. Можно повторить сбор.")
+        return
+    end = datetime.fromisoformat(data["daily_rank_end"]).date()
+    if (end + timedelta(days=1)).month != end.month:
+        try:
+            daily_save_rank_baseline(end.strftime("%Y-%m"), current)
+        except OSError:
+            await message.answer("Не удалось сохранить итог завершённого месяца на диске.")
+    await state.clear()
+    await message.answer("✅ Дневной отчёт собран. Скриншоты отработок, тренингов и прослушек добавьте вручную.",
                          reply_markup=menu_keyboard(MENU_SECTIONS["📊 Срезы и отчёты"] + [[BACK_TO_MENU]]))
 
 
