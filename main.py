@@ -1109,14 +1109,14 @@ async def handle_file(message: Message, state: FSMContext):
 async def use_salary(message, state, session, df, source):
     session.update(df=df, salary_source=source)
     report_type = session.get("type", "")
+    groups = sorted(set(group_numbers(df).dropna()), key=int)
+    await state.set_state(ReportFSM.waiting_for_group_number)
     if "Сравнительный" in report_type:
-        await process_comparative_report(message, df.copy(), "неделя" in report_type)
-        await state.clear()
+        await message.answer("Введите номера групп для сравнения через пробел или запятую, например: 34 41 42 47.\n"
+                             "Доступны: " + ", ".join(groups))
     else:
-        groups = sorted(set(group_numbers(df).dropna()), key=int)
         buttons = [InlineKeyboardButton(text=g, callback_data=f"pick_group:{g}") for g in groups]
         markup = InlineKeyboardMarkup(inline_keyboard=[buttons[i:i+5] for i in range(0,len(buttons),5)]) if buttons else None
-        await state.set_state(ReportFSM.waiting_for_group_number)
         await message.answer("Выберите группу или введите несколько через запятую:", reply_markup=markup)
 
 @dp.callback_query(ReportFSM.waiting_for_file, F.data == "reuse_salary")
@@ -1135,7 +1135,7 @@ async def pick_group(call, state):
 
 @dp.message(ReportFSM.waiting_for_group_number)
 async def handle_group_number(message: Message, state: FSMContext):
-    groups = [g.strip() for g in (message.text or "").split(",") if g.strip()]
+    groups = [g for g in re.split(r"[,;\s]+", (message.text or "").strip()) if g]
     await apply_groups(message, state, message.from_user.id, groups)
 
 async def apply_groups(message, state, user_id, groups):
@@ -1147,6 +1147,16 @@ async def apply_groups(message, state, user_id, groups):
     session["target_groups"] = list(dict.fromkeys(groups))
     report_type = session.get("type", "")
 
+    if "Сравнительный" in report_type:
+        try:
+            for project, part, caption_groups in daily_compare_parts(session["df"], session["target_groups"]):
+                await process_comparative_report(message, part, "неделя" in report_type,
+                                                 daily_targets=caption_groups, daily_project=project)
+        except (ValueError, KeyError, TelegramAPIError) as exc:
+            await message.answer(f"Не удалось построить сравнение: {exc}")
+            return
+        await state.clear()
+        return
     if report_type in ["Анализ группы", "Срез для группы", "Отчет в группу неделя"]:
         await ask_gp(message, session)
         await state.set_state(ReportFSM.waiting_for_gp_average)
@@ -2107,7 +2117,7 @@ async def process_comparative_report(message: Message, df: pd.DataFrame, is_week
     if daily_targets is not None:
         caption = "Сравнительная по ГП " + str(daily_project)
         if len(grouped) < 2:
-            caption += "\n⚠️ В файле только одна группа этого направления; сравнение неполное."
+            caption += "\n⚠️ Выбрана только одна группа; сравнение с другими невозможно."
         for group in daily_targets:
             item = grouped[grouped["Группа"].eq(group)]
             if item.empty:
@@ -3000,7 +3010,7 @@ def daily_project_name(label):
 
 def daily_project_map(frame):
     data = frame.assign(_daily_group=group_numbers(frame), _daily_project=frame["Группа"].map(daily_project_name))
-    data = data[data["_daily_group"].notna() & data["_daily_project"].ne("")]
+    data = data[data["_daily_group"].notna() & frame["Группа"].notna() & data["_daily_project"].ne("")]
     result = {}
     for group, part in data.groupby("_daily_group"):
         projects = list(dict.fromkeys(part["_daily_project"]))
@@ -3035,12 +3045,19 @@ def daily_entries_text(summaries, selected, project_map):
 
 
 def daily_compare_parts(frame, selected):
-    projects = frame["Группа"].map(daily_project_name)
+    # Compare exactly the requested supervisor groups; individual dialling
+    # projects ("Группа") must never remove or add operators to this selection.
     groups = group_numbers(frame)
-    wanted = list(dict.fromkeys(projects.loc[groups.isin(selected)]))
-    return [(project, frame.loc[projects.eq(project)].copy(),
-             [g for g in selected if g in set(groups.loc[projects.eq(project)])])
-            for project in wanted]
+    selected = list(dict.fromkeys(selected))
+    missing = [g for g in selected if g not in set(groups.dropna())]
+    if not selected or missing:
+        raise ValueError("Нет данных по выбранным группам: " + ", ".join(missing))
+    part = frame.loc[groups.isin(selected)].copy()
+    directions = {CONFIG["groups"].get(g) for g in selected}
+    label = next(iter(directions)) if len(directions) == 1 and None not in directions else "выбранные группы"
+    # By default show the supervisor's 47 group when included, otherwise all selected groups.
+    caption_groups = ["47"] if "47" in selected else selected
+    return [(label, part, caption_groups)]
 
 
 def daily_rank_snapshot(frame):
@@ -3221,7 +3238,7 @@ async def upload_daily_salary(message: Message, state: FSMContext):
         shifts = pd.to_numeric(frame["Смен"], errors="coerce")
         if shifts.isna().any() or shifts.gt(1).any() or shifts.lt(0).any():
             raise ValueError("В дневном срезе должны быть только смены за один день.")
-        frame = frame.loc[shifts.gt(0) & group_numbers(frame).notna() & frame["Группа"].notna()].copy()
+        frame = frame.loc[shifts.gt(0) & group_numbers(frame).notna()].copy()
         if frame.empty:
             raise ValueError("Нет строк с отработанными сменами.")
         data = await state.get_data()
@@ -3231,8 +3248,8 @@ async def upload_daily_salary(message: Message, state: FSMContext):
         return
     await state.update_data(daily_salary=frame, daily_day=day.isoformat(), daily_entries_text=entries_text)
     await state.set_state(ReportFSM.daily_comp_groups)
-    await message.answer("Какие группы вывести в сравнительных по ГП? Например: 47 или 17 29 47. "
-                         "В каждой таблице будут все группы этого направления из файла.\n"
+    await message.answer("Какие группы сравнить между собой? Например: 34 41 42 47. "
+                         "Будут учтены все операторы выбранных групп по ответственному, независимо от направления прозвона.\n"
                          "Доступны: " + daily_group_list(set(group_numbers(frame))))
 
 
