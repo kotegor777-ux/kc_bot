@@ -2989,6 +2989,17 @@ def daily_group_selection(raw, available):
     return groups
 
 
+def daily_comparison_sets(raw, available):
+    # Commas separate comparison tables; spaces separate groups within a table.
+    sets = []
+    for segment in (raw or "").split(","):
+        groups = list(dict.fromkeys(segment.split()))
+        if not groups or any(g not in available for g in groups):
+            raise ValueError("Введите доступные группы через пробел, а разные ГП — через запятую. Например: 34 41 42 47, 29 11 17.")
+        sets.append(groups)
+    return sets
+
+
 def daily_group_list(groups):
     return ", ".join(sorted(groups, key=int))
 
@@ -3248,8 +3259,9 @@ async def upload_daily_salary(message: Message, state: FSMContext):
         return
     await state.update_data(daily_salary=frame, daily_day=day.isoformat(), daily_entries_text=entries_text)
     await state.set_state(ReportFSM.daily_comp_groups)
-    await message.answer("Какие группы сравнить между собой? Например: 34 41 42 47. "
-                         "Будут учтены все операторы выбранных групп по ответственному, независимо от направления прозвона.\n"
+    await message.answer("Введите группы для сравнения. Пробел — группы внутри одной таблицы, запятая — новая таблица.\n"
+                         "Например: 34 41 42 47, 29 11 17.\n"
+                         "Учитываются все операторы по ответственному, независимо от направления прозвона.\n"
                          "Доступны: " + daily_group_list(set(group_numbers(frame))))
 
 
@@ -3257,11 +3269,11 @@ async def upload_daily_salary(message: Message, state: FSMContext):
 async def select_daily_comparisons(message: Message, state: FSMContext):
     data = await state.get_data()
     try:
-        selected = daily_group_selection(message.text, set(group_numbers(data["daily_salary"])))
+        selected = daily_comparison_sets(message.text, set(group_numbers(data["daily_salary"])))
     except ValueError as exc:
         await message.answer(str(exc))
         return
-    await state.update_data(daily_comp_targets=selected)
+    await state.update_data(daily_comp_sets=selected)
     await state.set_state(ReportFSM.daily_rank_file)
     await message.answer("3/4 · Пришлите «Зарплаты» с 1-го числа текущего месяца по дату отчёта. "
                          "Нужны группы 29, 47 и 17 и поле «Категория 1-4» для доли звонков первого ранга.")
@@ -3331,8 +3343,9 @@ async def deliver_daily_report(message, state, previous):
     try:
         for chunk in split_text(data["daily_entries_text"]):
             await message.answer(chunk)
-        for project, frame, selected in daily_compare_parts(data["daily_salary"], data["daily_comp_targets"]):
-            await process_comparative_report(message, frame, False, daily_targets=selected, daily_project=project)
+        for group_set in data["daily_comp_sets"]:
+            for project, frame, selected in daily_compare_parts(data["daily_salary"], group_set):
+                await process_comparative_report(message, frame, False, daily_targets=selected, daily_project=project)
         await answer_report_card(message, image,
                                  f"Динамика к полному месяцу {month}, в процентных пунктах.\nПервый ранг: категория от 1 до 1,5 включительно.",
                                  filename="first-rank.png")
