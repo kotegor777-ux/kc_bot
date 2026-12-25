@@ -13,7 +13,8 @@ import matplotlib.pyplot as plt
 from uuid import uuid4
 from zipfile import BadZipFile
 from aiogram.exceptions import TelegramAPIError
-from salary_compare import comparison_png, read_totals, workbook
+from salary_compare import (comparison_png, conversation_counts, crm_percentages,
+                            read_totals, salary_totals, workbook)
 from rating import CONFIG, calculate_rating, counts, growth, money, summary
 from datetime import datetime, timedelta, time as datetime_time
 from zoneinfo import ZoneInfo
@@ -250,23 +251,17 @@ def select_group(df, number):
 def prepare_salary(df):
     df = df.copy()
     df.columns = df.columns.astype(str).str.strip()
-    required = {"ФИО", "Ответственный", "Смен", "Рабочее время", "Время перерывов", "Всего", "Успешные", "Недозвон", "Некоректные", "% успешных по дозвону", "% дозвона до человека", "% у рабочего места"}
-    # Accept both spellings of the export column.
-    if "Некорректные" in df and "Некоректные" not in df:
-        df = df.rename(columns={"Некорректные": "Некоректные"})
+    required = {"ФИО", "Ответственный", "Смен", "Рабочее время", "Время перерывов", "Всего", "Успешные", "% успешных по дозвону", "% дозвона до человека", "% у рабочего места"}
     missing = required - set(df.columns)
     if missing:
         raise ValueError("Не хватает столбцов: " + ", ".join(sorted(missing)))
     df = df[df["ФИО"].notna() & ~df["ФИО"].astype(str).str.match(r"^\s*(итого|среднее|всего)\b", case=False)]
     if "ID" in df and df["ID"].dropna().duplicated().any():
         raise ValueError("В выгрузке повторяются ID операторов")
-    return df.copy()
-
-
-def count_human_contacts(df):
-    calls = df["Всего"].map(clean_num_val)
-    contact_rate = df["% дозвона до человека"].map(percent_value)
-    return (calls * contact_rate / 100).round().sum()
+    df = df.copy()
+    df["Разговоры"] = conversation_counts(df)
+    df.loc[df["Разговоры"].eq(0), "% успешных по дозвону"] = float("nan")
+    return df
 
 
 def group_averages(df, weekly):
@@ -627,7 +622,7 @@ def fmt_int_space(val) -> str:
     return f"{int(round(val)):,}".replace(",", " ")
 
 def fmt_pct_comma(val) -> str:
-    return f"{val:.2f}%".replace(".", ",")
+    return f"{val:.2f}%".replace(".", ",") if pd.notna(val) else "—"
 
 def generate_zakhod_report_text(df_raw: pd.DataFrame, target_group: str, *, focus=False):
     df = df_raw.copy()
@@ -958,14 +953,14 @@ def generate_mentor_report(mentor_map, df_before, df_after):
     col_fio_a = find_column(df_after, ["фио", "сотрудник", "оператор"])
     col_cat_b = find_column(df_before, ["категор"])
     col_cat_a = find_column(df_after, ["категор"])
-    col_cr_b = find_column(df_before, ["% успешных", "конверс", "cr"])
-    col_cr_a = find_column(df_after, ["% успешных", "конверс", "cr"])
+    col_cr_b = "% успешных по дозвону" if "% успешных по дозвону" in df_before else find_column(df_before, ["% успешных", "конверс", "cr"])
+    col_cr_a = "% успешных по дозвону" if "% успешных по дозвону" in df_after else find_column(df_after, ["% успешных", "конверс", "cr"])
     col_vsego_b = find_column(df_before, ["всего", "звонков"])
     col_vsego_a = find_column(df_after, ["всего", "звонков"])
     col_smen_b = find_column(df_before, ["смен"])
     col_smen_a = find_column(df_after, ["смен"])
-    col_dozvon_b = find_column(df_before, ["дозвон"])
-    col_dozvon_a = find_column(df_after, ["дозвон"])
+    col_dozvon_b = "% дозвона до человека" if "% дозвона до человека" in df_before else find_column(df_before, ["дозвон"])
+    col_dozvon_a = "% дозвона до человека" if "% дозвона до человека" in df_after else find_column(df_after, ["дозвон"])
     col_id = find_column(df_after, ["id", "айди"]) or find_column(df_before, ["id", "айди"])
     col_zp_a = find_column(df_after, ["зп", "за период", "оплата"])
 
@@ -996,23 +991,19 @@ def generate_mentor_report(mentor_map, df_before, df_after):
                 id_val = str(row_b[col_id]).replace(".0", "")
 
         cat_b = clean_num_val(row_b[col_cat_b], 4.0) if row_b is not None and col_cat_b else 4.0
-        cr_b = clean_num_val(row_b[col_cr_b], 0.0) if row_b is not None and col_cr_b else 0.0
         cr_b = percent_value(row_b[col_cr_b]) if row_b is not None and col_cr_b else float("nan")
         vsego_b = clean_num_val(row_b[col_vsego_b], 0) if row_b is not None and col_vsego_b else 0
         smen_b = clean_num_val(row_b[col_smen_b], 1) if row_b is not None and col_smen_b else 1
         smen_b = 1 if smen_b <= 0 else smen_b
         zv_smena_b = vsego_b / smen_b
-        dozvon_b = clean_num_val(row_b[col_dozvon_b], 0.0) if row_b is not None and col_dozvon_b else 0.0
         dozvon_b = percent_value(row_b[col_dozvon_b]) if row_b is not None and col_dozvon_b else float("nan")
 
         cat_a = clean_num_val(row_a[col_cat_a], 4.0) if row_a is not None and col_cat_a else 4.0
-        cr_a = clean_num_val(row_a[col_cr_a], 0.0) if row_a is not None and col_cr_a else 0.0
         cr_a = percent_value(row_a[col_cr_a]) if row_a is not None and col_cr_a else float("nan")
         vsego_a = clean_num_val(row_a[col_vsego_a], 0) if row_a is not None and col_vsego_a else 0
         smen_a = clean_num_val(row_a[col_smen_a], 1) if row_a is not None and col_smen_a else 1
         smen_a = 1 if smen_a <= 0 else smen_a
         zv_smena_a = vsego_a / smen_a
-        dozvon_a = clean_num_val(row_a[col_dozvon_a], 0.0) if row_a is not None and col_dozvon_a else 0.0
         dozvon_a = percent_value(row_a[col_dozvon_a]) if row_a is not None and col_dozvon_a else float("nan")
 
         zp_a = clean_num_val(row_a[col_zp_a], 0.0) if row_a is not None and col_zp_a else 0.0
@@ -1033,16 +1024,16 @@ def generate_mentor_report(mentor_map, df_before, df_after):
             "ID": id_val,
             "ФИО Оператора": fio_op,
             "Категория\nДО": f"{cat_b:.2f}".replace(".", ","),
-            "Конверсия\nДО": f"{cr_b:.2f}%".replace(".", ","),
+            "Конверсия\nДО": fmt_pct_comma(cr_b),
             "Звонков в\nсмену ДО": f"{int(round(zv_smena_b))}",
-            "% дозвона\nДО": f"{dozvon_b:.2f}%".replace(".", ","),
+            "% дозвона\nДО": fmt_pct_comma(dozvon_b),
             "Категория": f"{cat_a:.2f}".replace(".", ","),
-            "Конверсия": f"{cr_a:.2f}%".replace(".", ","),
+            "Конверсия": fmt_pct_comma(cr_a),
             "Звонков в\nсмену": f"{int(round(zv_smena_a))}",
             "Прирост": f"{prirost:+.2f}".replace(".", ",") if valid_pair else "Нет данных",
             "ЗП НС": zp_ns_str,
             "Смен": f"{int(round(smen_a))}",
-            "% дозвона": f"{dozvon_a:.2f}%".replace(".", ","),
+            "% дозвона": fmt_pct_comma(dozvon_a),
         })
 
     res_df = pd.DataFrame(rows)
@@ -1201,13 +1192,11 @@ async def auto_gp(call, state):
             await call.message.answer(f"Группа {group} работает по нескольким направлениям. Введите конверсию вручную.")
             return
         subset = df[df["Группа"].eq(dirs[0])]
-        denom = sum(subset[c].apply(clean_num_val).sum()*sign for c,sign in [("Всего",1),("Недозвон",-1),("Некоректные",-1)])
-        if session.get("type") in ("Анализ группы", "Срез для группы"):
-            denom = count_human_contacts(subset)
-        if len(set(group_numbers(subset).dropna())) < 2 or denom <= 0:
+        conversion = salary_totals(subset).conversion
+        if len(set(group_numbers(subset).dropna())) < 2 or pd.isna(conversion):
             await call.message.answer("Недостаточно данных по направлению. Введите конверсию вручную.")
             return
-        values.append(subset["Успешные"].apply(clean_num_val).sum()/denom*100)
+        values.append(conversion)
     await call.message.answer("Конверсия по направлению: " + ", ".join(f"{g}: {v:.2f}%" for g,v in zip(session["target_groups"],values)))
     await finish_gp(call.message, state, session, values)
 
@@ -1341,36 +1330,7 @@ async def process_report(message: Message, state: FSMContext, session: dict):
                 await message.answer(chunk, parse_mode="HTML")
             continue
 
-        def safe_sum_name(df, substr):
-            col = next((c for c in df.columns if substr.lower() in str(c).lower()), None)
-            if not col:
-                return 0
-            s = df[col].astype(str).str.replace(r"\s+", "", regex=True).str.replace(",", ".").str.replace("%", "")
-            return pd.to_numeric(s, errors="coerce").sum()
-
-        try:
-            sum_usp = safe_sum_name(df_target_full, "успешные")
-            sum_vsego = safe_sum_name(df_target_full, "всего")
-            sum_nedozvon = safe_sum_name(df_target_full, "недозвон")
-            sum_nekor = safe_sum_name(df_target_full, "некор")
-            sum_prinyatye = sum_vsego - sum_nedozvon - sum_nekor
-            real_avg_usp = (sum_usp / sum_prinyatye * 100) if sum_prinyatye > 0 else None
-        except Exception:
-            real_avg_usp = None
-
-        try:
-            sum_vsego = safe_sum_name(df_target_full, "всего")
-            sum_nedozvon = safe_sum_name(df_target_full, "недозвон")
-            real_avg_dozvon = ((sum_vsego - sum_nedozvon) / sum_vsego * 100) if sum_vsego > 0 else None
-        except Exception:
-            real_avg_dozvon = None
-
-        if report_type == "Срез для группы":
-            sum_vsego = df_target_full["Всего"].map(clean_num_val).sum()
-            sum_usp = df_target_full["Успешные"].map(clean_num_val).sum()
-            contacts = count_human_contacts(df_target_full)
-            real_avg_usp = 100 * sum_usp / contacts if contacts > 0 else None
-            real_avg_dozvon = 100 * contacts / sum_vsego if sum_vsego > 0 else None
+        sum_vsego, sum_usp, real_avg_usp, real_avg_dozvon = salary_totals(df_target_full)
 
         is_weekly_group = (report_type == "Отчет в группу неделя")
         averages = group_averages(df_target_full, is_weekly_group)
@@ -1472,7 +1432,7 @@ def build_group_message_text(group, calls, successful, conversion, gp_average, w
         f"Среднее рабочее время на оператора — <b>{work_time}</b>.",
     ]
     benchmark = f"По ГП — <b>{percent(gp_average)}%</b>."
-    if conversion is None:
+    if pd.isna(conversion):
         lines.extend([f"Конверсия по дозвону — нет данных. {benchmark}",
                       "Фокус на смену — проверить данные по дозвонам и продолжить обработку заявок."])
     else:
@@ -1489,7 +1449,7 @@ def build_group_message_text(group, calls, successful, conversion, gp_average, w
 
 
 def build_stars_message(df, group, conversion, gp_average):
-    group_percent = fmt_pct_comma(conversion) if conversion is not None else "нет данных"
+    group_percent = fmt_pct_comma(conversion) if pd.notna(conversion) else "нет данных"
     lines = [
         f"⭐ <b>Звёздочки по успешкам · группа {group}</b>",
         f"Конверсия по дозвону по ГП — <b>{fmt_pct_comma(gp_average)}</b>",
@@ -1685,13 +1645,9 @@ def generate_admin_text(df_all, shtat, smena, gp_avg, real_avg_usp=None, real_av
     if df.empty:
         return f"Нет данных по {target_group} группе."
 
-    def clean_pct(col):
-        res = pd.to_numeric(df[col].astype(str).str.replace("%", "").str.replace(",", "."), errors="coerce")
-        return df[col].apply(percent_value)
-
-    avg_usp_dozvon = real_avg_usp if real_avg_usp is not None else clean_pct("% успешных по дозвону").mean()
-    avg_dozvon = real_avg_dozvon if real_avg_dozvon is not None else clean_pct("% дозвона до человека").mean()
-    avg_rab_mesto_series = clean_pct("% у рабочего места")
+    if real_avg_usp is None or real_avg_dozvon is None:
+        _, _, real_avg_usp, real_avg_dozvon = salary_totals(df)
+    avg_rab_mesto_series = df["% у рабочего места"].map(percent_value)
     avg_rab_mesto = avg_rab_mesto_series.mean()
 
     avg_usp = pd.to_numeric(df["Успешные"], errors="coerce").mean()
@@ -1711,9 +1667,12 @@ def generate_admin_text(df_all, shtat, smena, gp_avg, real_avg_usp=None, real_av
     if prod_hours_str.startswith(":"):
         prod_hours_str = "0" + prod_hours_str
 
-    admin_report = f"""<b>КЦ УД {target_group} Солянка прочее</b>
-% усп. по дозвону - <b>{avg_usp_dozvon:.2f}%</b>
-% дозвон до человека - <b>{avg_dozvon:.0f}%</b>
+    project = daily_project_map(df).get(str(target_group)) if "Группа" in df else None
+    project = project or CONFIG["groups"].get(str(target_group), "")
+    heading = f"КЦ УД {target_group} {html.escape(project)}".strip()
+    admin_report = f"""<b>{heading}</b>
+% усп. по дозвону - <b>{fmt_pct_comma(real_avg_usp)}</b>
+% дозвон до человека - <b>{fmt_pct_comma(real_avg_dozvon)}</b>
 % у рабочего места - <b>{avg_rab_mesto:.1f}</b>
 Среднее количество усп: <b>{avg_usp:.2f}</b>
 Заявок на оператора: <b>{avg_vsego:.2f}</b>
@@ -1733,7 +1692,6 @@ def render_dataframe_to_image(df_original, gp_avg=0.0, real_avg_usp=None, real_a
     numeric_cols = [c for c in ["Успешные", "Всего", "ЗП", "Категория"] if c in df.columns]
 
     for col in pct_cols:
-        val = pd.to_numeric(df[col].astype(str).str.replace("%", "").str.replace(",", "."), errors="coerce")
         df[col] = df[col].apply(percent_value)
     for col in numeric_cols:
         df[col] = pd.to_numeric(df[col].astype(str).str.replace(",", "."), errors="coerce")
@@ -1800,7 +1758,7 @@ def render_dataframe_to_image(df_original, gp_avg=0.0, real_avg_usp=None, real_a
         return v
 
     for col in pct_cols:
-        display_df[col] = display_df[col].apply(lambda x: f"{x:.2f}%" if pd.notnull(x) and x != "" else "")
+        display_df[col] = display_df[col].apply(fmt_pct_comma)
     for col in ["Успешные", "Всего", "ЗП"]:
         if col in display_df.columns:
             display_df[col] = display_df[col].apply(lambda x: f"{x:.0f}" if pd.notnull(x) and x != "" else "")
@@ -1830,7 +1788,7 @@ def render_dataframe_to_image(df_original, gp_avg=0.0, real_avg_usp=None, real_a
     fig, ax = plt.subplots(figsize=(fig_w, fig_h))
     ax.axis("off")
     if report_title:
-        ax.set_title(report_title + f"   |   Операторов: {len(df_original)}   |   ГП: {gp_avg:.2f}%", loc="left", fontsize=12, fontweight="bold", pad=15)
+        ax.set_title(report_title + f"   |   Операторов: {len(df_original)}   |   ГП: {fmt_pct_comma(gp_avg)}", loc="left", fontsize=12, fontweight="bold", pad=15)
 
     cols_count = len(display_df.columns)
     col_widths = [0.32] + [0.68 / (cols_count - 1)] * (cols_count - 1)
@@ -1856,7 +1814,7 @@ def render_dataframe_to_image(df_original, gp_avg=0.0, real_avg_usp=None, real_a
     usp_col = "% успешных по дозвону"
 
     def get_usp_color(v):
-        if gp_avg <= 0 or pd.isnull(v):
+        if pd.isna(gp_avg) or gp_avg <= 0 or pd.isnull(v):
             return "#ffffff"
         t1, t2, t3, t4 = gp_avg * 0.70, gp_avg * 0.85, gp_avg * 1.15, gp_avg * 1.30
         if v < t1:
@@ -1949,11 +1907,8 @@ async def process_comparative_report(message: Message, df: pd.DataFrame, is_week
 
     df["Успешные_num"] = clean_num("Успешные")
     df["Всего_num"] = clean_num("Всего")
-    df["Недозвон_num"] = clean_num("Недозвон")
-    df["Некор_num"] = clean_num("Некоректные") if (focus_period or daily_targets is not None) else (clean_num("Некорректные") if "Некорректные" in df.columns else clean_num("Некор"))
     df["Смен_num"] = clean_num("Смен")
     df["ЗП_num"] = clean_num("ЗП")
-    df["У_раб_места_num"] = clean_num("% у рабочего места")
     df["У_раб_места_num"] = df["% у рабочего места"].apply(percent_value)
 
     if not is_weekly and daily_targets is None:
@@ -1962,8 +1917,7 @@ async def process_comparative_report(message: Message, df: pd.DataFrame, is_week
         Смен=("Смен_num", "sum"),
         ОБРАБОТАНО=("Всего_num", "sum"),
         УСПЕШНЫЕ=("Успешные_num", "sum"),
-        Недозвон=("Недозвон_num", "sum"),
-        Некор=("Некор_num", "sum"),
+        Разговоры=("Разговоры", "sum"),
         Рабочее_сек=("Рабочее_сек", "sum"),
         Перерыв_сек=("Перерыв_сек", "sum"),
         ЗП=("ЗП_num", "sum"),
@@ -1974,18 +1928,19 @@ async def process_comparative_report(message: Message, df: pd.DataFrame, is_week
         raise ValueError("В одной из групп отсутствуют смены")
 
 
-    grouped["CR%"] = (grouped["УСПЕШНЫЕ"] / (grouped["ОБРАБОТАНО"] - grouped["Недозвон"] - grouped["Некор"]).where(lambda x: x > 0)) * 100
+    grouped["CR%"], grouped["% ДОЗВОНА"] = crm_percentages(
+        grouped["ОБРАБОТАНО"], grouped["Разговоры"], grouped["УСПЕШНЫЕ"]
+    )
     grouped["ЗАЯВОК НА ОП"] = grouped["ОБРАБОТАНО"] / grouped["Смен"].replace(0, 1)
     grouped["УСПЕШЕК НА ОП"] = grouped["УСПЕШНЫЕ"] / grouped["Смен"].replace(0, 1)
     grouped["Продуктивное_сек_оп"] = grouped["Рабочее_сек"] / grouped["Смен"].replace(0, 1)
     grouped["Перерыв_сек_оп"] = grouped["Перерыв_сек"] / grouped["Смен"].replace(0, 1)
-    grouped["% ДОЗВОНА"] = ((grouped["ОБРАБОТАНО"] - grouped["Недозвон"]) / grouped["ОБРАБОТАНО"].replace(0, 1)) * 100
     grouped["ОПЛАТА"] = grouped["ЗП"]
     grouped["ОПЛАТА НА ОП"] = grouped["ОПЛАТА"] / grouped["Смен"].replace(0, 1)
 
     final_df = pd.DataFrame()
     final_df["Группа"] = grouped["Группа"]
-    final_df["CR%"] = grouped["CR%"].apply(lambda x: f"{x:.2f}%")
+    final_df["CR%"] = grouped["CR%"].apply(fmt_pct_comma)
     final_df["Смен"] = grouped["Смен"].astype(int)
     final_df["Обрабо\n-тано"] = grouped["ОБРАБОТАНО"].astype(int)
     final_df["Заявок\nна ОП"] = grouped["ЗАЯВОК НА ОП"].apply(lambda x: f"{x:.2f}")
@@ -1994,26 +1949,24 @@ async def process_comparative_report(message: Message, df: pd.DataFrame, is_week
     final_df["Прод. время\nна ОП"] = grouped["Продуктивное_сек_оп"].apply(lambda s: format_seconds_global(s))
     final_df["Перерывы\nна ОП"] = grouped["Перерыв_сек_оп"].apply(lambda s: format_seconds_global(s))
     final_df["% у раб.\nместа"] = grouped["У_раб_места"].apply(lambda x: f"{x:.2f}%")
-    final_df["% дозвона"] = grouped["% ДОЗВОНА"].apply(lambda x: f"{x:.2f}%")
+    final_df["% дозвона"] = grouped["% ДОЗВОНА"].apply(fmt_pct_comma)
     final_df["Оплата"] = grouped["ОПЛАТА"].apply(lambda x: f"{x:.2f}")
     final_df["Оплата\nна ОП"] = grouped["ОПЛАТА НА ОП"].apply(lambda x: f"{x:.2f}")
 
     total_smen = grouped["Смен"].sum()
     total_obrabotano = grouped["ОБРАБОТАНО"].sum()
     total_uspeshnye = grouped["УСПЕШНЫЕ"].sum()
-    total_nedozvon = grouped["Недозвон"].sum()
-    total_nekor = grouped["Некор"].sum()
+    total_contacts = grouped["Разговоры"].sum()
     total_rabochee_sek = grouped["Рабочее_сек"].sum()
     total_pereryv_sek = grouped["Перерыв_сек"].sum()
     total_zp = grouped["ЗП"].sum()
 
-    total_cr = (total_uspeshnye / (total_obrabotano - total_nedozvon - total_nekor) * 100) if (total_obrabotano - total_nedozvon - total_nekor) > 0 else 0
+    total_cr, total_dozvon = crm_percentages(total_obrabotano, total_contacts, total_uspeshnye)
     total_zayavok_op = total_obrabotano / total_smen if total_smen > 0 else 0
     total_uspeshek_op = total_uspeshnye / total_smen if total_smen > 0 else 0
     total_prod_op = total_rabochee_sek / total_smen if total_smen > 0 else 0
     total_pereryv_op = total_pereryv_sek / total_smen if total_smen > 0 else 0
     total_rab_mesto = grouped["У_раб_места"].mean()
-    total_dozvon = ((total_obrabotano - total_nedozvon) / total_obrabotano * 100) if total_obrabotano > 0 else 0
     total_oplata_op = total_zp / total_smen if total_smen > 0 else 0
 
     if focus_period and grouped["Группа"].eq("47").any() and grouped.loc[grouped["Группа"].eq("47"), "CR%"].notna().any():
@@ -2055,7 +2008,7 @@ async def process_comparative_report(message: Message, df: pd.DataFrame, is_week
 
     itogo_row = {
         "Группа": "ИТОГО",
-        "CR%": f"{total_cr:.2f}%",
+        "CR%": fmt_pct_comma(total_cr),
         "Смен": int(total_smen),
         "Обрабо\n-тано": int(total_obrabotano),
         "Заявок\nна ОП": f"{total_zayavok_op:.2f}",
@@ -2064,7 +2017,7 @@ async def process_comparative_report(message: Message, df: pd.DataFrame, is_week
         "Прод. время\nна ОП": format_seconds_global(total_prod_op),
         "Перерывы\nна ОП": format_seconds_global(total_pereryv_op),
         "% у раб.\nместа": f"{total_rab_mesto:.2f}%",
-        "% дозвона": f"{total_dozvon:.2f}%",
+        "% дозвона": fmt_pct_comma(total_dozvon),
         "Оплата": f"{total_zp:.2f}",
         "Оплата\nна ОП": f"{total_oplata_op:.2f}",
     }
@@ -2168,7 +2121,9 @@ def salary_period(name):
 
 def remember_rating(user, frame, name):
     ranking = calculate_rating(frame)
-    metrics = ["ID", "Смен", "Рабочее время", "Всего", "Успешные", "% дозвона до человека", "% успешных по дозвону", "За период"]
+    metrics = ["ID", "Смен", "Рабочее время", "Всего", "Успешные", "Разговоры", "% дозвона до человека", "% успешных по дозвону", "За период"]
+    if "Разговоры" not in frame:
+        frame = frame.assign(Разговоры=conversation_counts(frame))
     ranking = ranking.merge(frame[metrics], on="ID", validate="one_to_one")
     if ranking.empty:
         raise ValueError("В Excel нет строк, подходящих для расчёта рейтинга.")
@@ -2237,9 +2192,7 @@ def weekly_focus(frame, group, source=None, period="Неделя"):
         return "Нет строк с достаточными данными для расчёта фокус-группы."
     operators = operators.sort_values(["cr", "calls_num"], ascending=[True, False])
     selected = operators.head(5)
-    group_calls = frame["Всего"].map(clean_num_val).sum()
-    reached = group_calls - frame["Недозвон"].map(clean_num_val).sum() - frame["Некоректные"].map(clean_num_val).sum()
-    group_cr = frame["Успешные"].map(clean_num_val).sum() * 100 / reached if reached > 0 else float("nan")
+    group_cr = salary_totals(frame).conversion
     hours_ref = operators.work_num.sum() / operators.shifts_num.sum()
     deadline = focus_deadline(source, period)
     lines = [f"{len(selected)} сотрудников с самой низкой конверсией по дозвону при среднем показателе группы {fmt_pct_comma(group_cr)}. "
@@ -2509,8 +2462,7 @@ async def show_operator(message: Message, state: FSMContext):
     row = rows.iloc[0]
     peers = ranking[ranking["Группа"].eq("47")]
     direction = ranking[ranking["ГП"].eq(row["ГП"])]
-    hits = (direction["Всего"].map(clean_num_val) * direction["% дозвона до человека"].map(percent_value) / 100).round().sum()
-    goal = direction["Успешные"].map(clean_num_val).sum() * 100 / hits if hits else float("nan")
+    goal = salary_totals(direction).conversion
     card = operator_card(row, operator_benchmarks(peers), goal)
     gap = money(row["До перехода"]) if pd.notna(row["До перехода"]) else "верхняя категория"
     await message.answer(f"{card}\nКатегория {row['Категория']} · место {row['Место']} в ГП · до перехода: {gap}"
@@ -2606,8 +2558,7 @@ async def send_operator_rating(message, ranking, source, group):
             key = row["ГП"], category - 1
             if key not in cohorts:
                 peers = ranking.loc[ranking["ГП"].eq(key[0]) & ranking["Категория"].eq(key[1])]
-                contacts = count_human_contacts(peers)
-                goal = peers["Успешные"].map(clean_num_val).sum() * 100 / contacts if contacts else float("nan")
+                goal = salary_totals(peers).conversion
                 cohorts[key] = operator_benchmarks(peers), goal
 
             gap = f"{row['До перехода']:,.2f}".replace(",", " ").replace(".", ",")
@@ -2698,14 +2649,9 @@ def slice_image(frame, period, source):
     if group.empty:
         raise ValueError("В файле нет операторов 47-й группы с отработанными сменами.")
     averages = group_averages(group.assign(Смен=shifts), True)
-    calls = group["Всего"].apply(clean_num_val).sum()
-    wins = group["Успешные"].apply(clean_num_val).sum()
-    missed = group["Недозвон"].apply(clean_num_val).sum()
-    reached = calls - missed - group["Некоректные"].apply(clean_num_val).sum()
-    cr = wins / reached * 100 if reached > 0 else None
+    _, _, cr, reach = salary_totals(group)
     gp = frame[group_numbers(frame).map(CONFIG["groups"]).eq(CONFIG["groups"]["47"])]
-    gp_calls = gp["Всего"].apply(clean_num_val).sum() - gp["Недозвон"].apply(clean_num_val).sum() - gp["Некоректные"].apply(clean_num_val).sum()
-    gp_cr = gp["Успешные"].apply(clean_num_val).sum() / gp_calls * 100 if gp_calls > 0 else 0
+    gp_cr = salary_totals(gp).conversion
     shown = group.copy()
     shown["ФИО"] = shown["ФИО"].map(clean_fio_string)
     for col in ("Рабочее время", "Время перерывов"):
@@ -2717,8 +2663,8 @@ def slice_image(frame, period, source):
                "% успешных по дозвону", "Успешные", "Всего", "Категория", "ЗП"]
     image = render_dataframe_to_image(
         shown[[col for col in columns if col in shown]], gp_cr, cr,
-        (calls - missed) / calls * 100 if calls else None, averages,
-        f"Группа 47 | {period} · на смену | Операторов: {len(group)} | ГП: {fmt_pct_comma(gp_cr)}",
+        reach, averages,
+        f"Группа 47 | {period} · на смену",
     )
     text = weekly_focus(group, "47", source, period)
     return image.getvalue(), text

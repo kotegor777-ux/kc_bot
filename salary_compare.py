@@ -2,10 +2,76 @@
 import io
 import re
 from collections import defaultdict
+from typing import NamedTuple
 
 import openpyxl
+import pandas as pd
 import xlsxwriter
 from matplotlib.figure import Figure
+
+
+def _count(value):
+    if pd.isna(value) or str(value).strip() in ("", "-", "—"):
+        return 0
+    number = float("".join(str(value).split()).replace(",", "."))
+    if not number.is_integer() or number < 0:
+        raise ValueError("Проверьте количество заявок и статусы в выгрузке.")
+    return int(number)
+
+
+def _fraction(value):
+    if pd.isna(value) or str(value).strip() in ("", "-", "—"):
+        return 0.0
+    text = str(value).strip().replace(",", ".")
+    return float(text.rstrip("%")) / (100 if text.endswith("%") else 1)
+
+
+def _counts(row):
+    """CRM: разговоры — три статуса. Отклонённые повторно не вычитаем."""
+    calls = _count(row["Всего"])
+    success = _count(row["Успешные"])
+    inactive = row.get("Не актуальные", row.get("Неактуальные"))
+    callbacks = row.get("Перезвон")
+    if pd.notna(inactive) and pd.notna(callbacks):
+        contacts = success + _count(inactive) + _count(callbacks)
+    else:
+        # Старые выгрузки без детализации: округляем отдельно по оператору.
+        contacts = round(calls * _fraction(row["% дозвона до человека"]))
+    if not 0 <= success <= contacts <= calls:
+        raise ValueError("Проверьте число заявок, разговоров и успешных в выгрузке.")
+    return calls, contacts, success
+
+
+def conversation_counts(frame):
+    columns = ["Всего", "Успешные", "Не актуальные", "Неактуальные",
+               "Перезвон", "% дозвона до человека"]
+    rows = frame[[c for c in columns if c in frame]].to_dict("records")
+    return pd.Series([_counts(row)[1] for row in rows], index=frame.index, dtype="int64")
+
+
+def crm_percentages(calls, contacts, success):
+    """Проценты считаем по суммам за весь период до деления на смены."""
+    if isinstance(calls, pd.Series):
+        return (success / contacts.where(contacts > 0) * 100,
+                contacts / calls.where(calls > 0) * 100)
+    conversion, reach = rates((calls, contacts, success))
+    return tuple(value * 100 if value is not None else float("nan")
+                 for value in (conversion, reach))
+
+
+class SalaryTotals(NamedTuple):
+    calls: int
+    success: int
+    conversion: float
+    reach: float
+
+
+def salary_totals(frame):
+    calls = frame["Всего"].map(_count).sum()
+    success = frame["Успешные"].map(_count).sum()
+    contacts = frame["Разговоры"] if "Разговоры" in frame else conversation_counts(frame)
+    conversion, reach = crm_percentages(calls, contacts.sum(), success)
+    return SalaryTotals(calls, success, conversion, reach)
 
 
 def read_totals(stream):
@@ -13,23 +79,23 @@ def read_totals(stream):
     totals = defaultdict(lambda: [0, 0, 0])
     try:
         rows = iter(book.active.values)
-        header = next(rows, ())
+        header = [str(name).strip() for name in next(rows, ())]
         columns = ["Группа", "Ответственный", "Всего", "% дозвона до человека",
                    "Успешные", "% успешных по дозвону"]
         missing = [name for name in columns if name not in header]
         if missing:
             raise ValueError("Отсутствуют колонки: " + ", ".join(missing))
-        indexes = [header.index(name) for name in columns]
         for line, row in enumerate(rows, 2):
-            project, owner, calls, rate, success, conversion = (row[i] for i in indexes)
+            record = dict(zip(header, row))
+            project, owner = record["Группа"], record["Ответственный"]
             group = re.match(r"^\s*(\d+)\b", str(owner))
             if not project or not group:
                 continue
-            calls, success = int(calls or 0), int(success or 0)
-            hits = round(calls * (rate or 0))
-            if (not 0 <= success <= hits <= calls or
-                    abs(hits - calls * (rate or 0)) > calls * .00005 + 1e-8 or
-                    abs(success - hits * (conversion or 0)) > hits * .00005 + 1e-8):
+            calls, hits, success = _counts(record)
+            rate = _fraction(record["% дозвона до человека"])
+            conversion = _fraction(record["% успешных по дозвону"])
+            if (abs(hits - calls * rate) > calls * .00005 + 1e-8 or
+                    abs(success - hits * conversion) > hits * .00005 + 1e-8):
                 raise ValueError(f"Строка {line}: проверьте число звонков и проценты дозвона.")
             counts = totals[str(project).strip(), int(group[1])]
             counts[0] += calls
