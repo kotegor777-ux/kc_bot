@@ -69,3 +69,22 @@ class TestRanks(unittest.TestCase):
         self.assertEqual(x['c'],200)
         self.assertIsNone(x['p'])
         self.assertEqual(rc.report(1,'47','cut',False,True,lambda n:'@tester'),['@tester'])
+
+    def test_copy_names(self):
+        for suffix in (' (1)', '(2)', ' (1)(2)', ' （2）'):
+            name='Зарплаты за период 01.12.2026 - 28.12.2026'+suffix+'.xlsx'
+            self.assertEqual(rc.parse(name,sheet())[:2],('2026-12-28','month'))
+        for name in ('28.12.2026 (1).xlsx','28_12_2026__28_12_2026(2).xlsx',
+                     '2026-12-28.xlsx (1)', '28.12.20\u200b26(2).XLSX'):
+            self.assertEqual(rc.parse(name,sheet())[:2],('2026-12-28','day'))
+        for name in ('Зарплаты (2).xlsx','31.02.2026 (1).xlsx','01.12 - 28.12.2026.xlsx'):
+            with self.assertRaises(rc.PeriodError):
+                rc.period(name)
+
+    def test_mixed_archive(self):
+        buf=io.BytesIO()
+        with ZipFile(buf,'w') as z:
+            z.writestr('folder/01.12.2026 - 28.12.2026 (2).xlsx',sheet())
+            z.writestr('report (1).xlsx',sheet())
+        self.assertIn('report (1)',rc.save(1,'47','history (2).zip',buf.getvalue()))
+        self.assertEqual(rc.load(1,'47')[3]['47']['c'],100)

@@ -7,6 +7,7 @@ import os
 import re
 import sqlite3
 import zipfile
+import unicodedata
 from collections import defaultdict
 from contextlib import closing
 from datetime import date, datetime, timedelta
@@ -39,11 +40,41 @@ def db():
     return con
 
 
+class PeriodError(ValueError):
+    """The uploader can supply a period without uploading the file again."""
+
+
+def clean_filename(name):
+    name = unicodedata.normalize("NFKC", name or "")
+    name = "".join(c for c in name if unicodedata.category(c) != "Cf")
+    return re.sub(r"(?:\s*\(\s*\d{1,3}\s*\))+$", "", name.strip()).strip()
+
+
+def period(name):
+    text = re.sub(r"\.xlsx$", "", clean_filename(name), flags=re.I)
+    text = clean_filename(text)
+    # Telegram clients may replace dots or spaces with underscores.
+    sep = r"\s*[._/-]\s*"
+    tokens = re.findall(rf"(?<!\d)(\d{{4}}{sep}\d{{1,2}}{sep}\d{{1,2}}|"
+                        rf"\d{{1,2}}{sep}\d{{1,2}}{sep}\d{{4}})(?!\d)", text)
+    if len(tokens) not in (1, 2):
+        raise PeriodError("Не удалось определить период.")
+    if len(tokens)==1 and re.search(r"(?<!\d)\d{1,2}[._/]\d{1,2}\s*[-–—]", text.replace(tokens[0], "")):
+        raise PeriodError("Укажите год в обеих датах.")
+    try:
+        dates = []
+        for token in tokens:
+            parts = list(map(int,re.split(sep,token)))
+            dates.append(date(*(parts if parts[0]>999 else parts[::-1])))
+    except ValueError as exc:
+        raise PeriodError("Проверьте календарные даты.") from exc
+    if dates[-1] < dates[0]:
+        raise PeriodError("Конец периода раньше начала.")
+    return dates[0], dates[-1]
+
+
 def parse(name, data):
-    dates = re.findall(r'\d{2}\.\d{2}\.\d{4}', name)
-    if len(dates) != 2:
-        raise ValueError("Нужны две даты в имени файла, например 01.12.2026 - 28.12.2026.xlsx")
-    start, end = [datetime.strptime(t, "%d.%m.%Y").date() for t in dates]
+    start, end = period(name)
     if start != end and start != end.replace(day=1):
         return None
     with zipfile.ZipFile(io.BytesIO(data)) as book:
@@ -86,6 +117,8 @@ def parse(name, data):
 
 
 def save(owner, group, name, data):
+    name = clean_filename(name)
+    undated = []
     files = {}
     skipped = 0
 
@@ -104,12 +137,18 @@ def save(owner, group, name, data):
 
     if name.lower().endswith(".zip"):
         with zipfile.ZipFile(io.BytesIO(data)) as archive:
-            items = [x for x in archive.infolist() if x.filename.lower().endswith(".xlsx")
+            items = [x for x in archive.infolist() if clean_filename(x.filename).lower().endswith(".xlsx")
                      and not x.filename.startswith("__MACOSX/") and not x.filename.split("/")[-1].startswith((".", "~"))]
             if len(items)>100 or sum(x.file_size for x in items)>120*1024**2:
                 raise ValueError("Разделите архив на части до 100 таблиц и 120 МБ.")
             for x in items:
-                add(x.filename.split("/")[-1],archive.read(x))
+                filename = x.filename.split("/")[-1]
+                try:
+                    add(filename,archive.read(x))
+                except PeriodError:
+                    undated.append(filename[:90])
+        if undated and not files:
+            raise ValueError("В ZIP нет срезов с понятными датами. Отправьте отдельно с датой в подписи: "+undated[0])
     elif name.lower().endswith(".xlsx"):
         add(name,data)
     if not files:
@@ -120,7 +159,9 @@ def save(owner, group, name, data):
     included = sorted(set(k[0] for k in files if k[0] in GROUPS))
     return (f"Группы: {', '.join(included) or 'только данные ГП'}. Для {group}: "
             f"{sum(k[0]==group and k[2]=='day' for k in files)} дневных, "
-            f"{sum(k[0]==group and k[2]=='month' for k in files)} месячных. Пропущено периодов: {skipped}.")
+            f"{sum(k[0]==group and k[2]=='month' for k in files)} месячных. Пропущено периодов: {skipped}."
+            + (f"\nНе загружено из-за дат: {len(undated)}. Отправьте отдельно с датой в подписи: "
+               + ", ".join(undated[:3]) if undated else ""))
 
 
 def options(owner,g,settings=None):
@@ -245,7 +286,8 @@ def keyboard(g, action='', show=False, tags=False):
           [btn("🛡 Запас дозвонов","safe"),btn("🔍 Поиск","find")],
           [btn(str(i)+" кат.",str(i)) for i in range(1,5)],
           [btn("📈 Динамика","trend"),btn("📊 Доля звонков","share")],
-          [btn("📥 Загрузить срез / ZIP","upload"),btn("⚙️ Настройки","cfg")]]
+          [btn("📥 Загрузить срез / ZIP","upload"),btn("⚙️ Настройки","cfg")],
+          [InlineKeyboardButton(text="🏷 Загрузить базу тегов",callback_data="rank_tags_upload")]]
     if action in ('cut','edge','safe','1','2','3','4'):
         controls=[btn('С цифрами' if tags else 'Только теги',action,g,show,not tags)]
         if action=='cut':
@@ -390,7 +432,7 @@ def register_rank_control(dp,get_tags,resolve):
             await state.set_state(dict(upload=Mode.upload,find=Mode.query,cfg=Mode.config)[action])
             await state.update_data(rank_group=g)
             cfg=options(owner,g)
-            prompt=dict(upload="Отправьте XLSX с начала месяца и дневные «Зарплаты» по одному или ZIP. Две даты в имени. Срез группы за ту же дату заменяется целиком. Для 7 смен нужны все дни, включая выходные. Недельные файлы пропускаются. Теги — через «Настройки» главного меню.",
+            prompt=dict(upload="Отправьте XLSX с начала месяца и дневные «Зарплаты» по одному или ZIP. Номера копий (1), (2) допустимы. В имени или подписи к XLSX укажите день либо обе даты с годом. Срез группы за ту же дату заменяется целиком. Для 7 смен нужны все дни, включая выходные. Недельные файлы пропускаются. Теги — через «Настройки» главного меню.",
                 find="Введите фамилию, ID или @тег.",
                 cfg=f"Отправьте четыре числа через пробел: минимум звонков, порог конверсии %, пауза в минутах, средняя ГП % (0 — авто по полным группам 34/41/42/47 или 11/17/29).\nСейчас: {cfg['minimum']} {cfg['target']} {cfg['idle']} {cfg['gp']}")[action]
             await call.message.answer(f"Группа {g}. "+prompt,reply_markup=keyboard(g))
@@ -399,21 +441,61 @@ def register_rank_control(dp,get_tags,resolve):
         else:
             await send(call.message,owner,g,action,show=='1',tags=='1')
 
-    @dp.message(Mode.upload,F.document)
-    async def upload(message,state):
+    async def import_document(message,state,file_id,name):
         g=(await state.get_data())['rank_group']
         try:
-            if (message.document.file_size or 0)>20*1024**2:
-                raise ValueError("Разделите файлы на части до 20 МБ.")
             async with LOCK:
-                data=await message.bot.download(message.document)
-                text=await asyncio.to_thread(save,message.from_user.id,g,message.document.file_name or '',data.read())
+                data=await message.bot.download(file_id)
+                text=await asyncio.to_thread(save,message.from_user.id,g,name,data.read())
+        except PeriodError as exc:
+            await state.update_data(pending_rank_file=file_id)
+            await message.answer(f"{exc} Пришлите дату для этого файла (28.12.2026) или период "
+                                 "(01.12.2026 - 28.12.2026). Повторно отправлять файл не нужно.")
+            return
         except ValueError as exc:
             text="Не сохранено. "+str(exc)[:240]
         except Exception:
             logging.exception("Ошибка импорта рангов")
             text="Ошибка загрузки. Проверьте XLSX или ZIP и повторите."
+        else:
+            await state.update_data(pending_rank_file=None)
         await message.answer(text+"\nМожно отправить ещё файл или выбрать отчёт.",reply_markup=keyboard(g))
+
+    @dp.message(Mode.upload,F.document)
+    async def upload(message,state):
+        doc=message.document
+        await state.update_data(pending_rank_file=None)
+        if (doc.file_size or 0)>20*1024**2:
+            await message.answer("Разделите файлы на части до 20 МБ.")
+            return
+        name=clean_filename(doc.file_name or "report.xlsx")
+        if name.lower().endswith(".xlsx"):
+            try:
+                period(name)
+            except PeriodError:
+                name=(message.caption or "")+".xlsx"
+                try:
+                    period(name)
+                except PeriodError:
+                    await state.update_data(pending_rank_file=doc.file_id)
+                    await message.answer(f"Уточните период для «{doc.file_name or 'Excel'}». "
+                                         "Напишите день 28.12.2026 или диапазон 01.12.2026 - 28.12.2026. "
+                                         "Повторно отправлять файл не нужно.")
+                    return
+        await import_document(message,state,doc.file_id,name)
+
+    @dp.message(Mode.upload,F.text)
+    async def date_reply(message,state):
+        pending=(await state.get_data()).get('pending_rank_file')
+        if not pending:
+            await message.answer("Пришлите файл XLSX или ZIP.")
+            return
+        try:
+            period(message.text)
+        except PeriodError as exc:
+            await message.answer(f"{exc} Пример: 28.12.2026 или 01.12.2026 - 28.12.2026.")
+            return
+        await import_document(message,state,pending,message.text+".xlsx")
 
     @dp.message(Mode.query,F.text)
     async def search(message,state):

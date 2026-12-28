@@ -837,8 +837,15 @@ async def process_new_template_text(message: Message, state: FSMContext):
 
 @dp.message(F.text == "Загрузить базу тегов")
 async def cmd_load_tags(message: Message, state: FSMContext):
-    await message.answer("Отправьте Excel-файл с тегами.\n1-й столбец: ФИО, 2-й столбец: @username.")
+    await message.answer("Пришлите полную базу тегов в Excel. Первая строка — заголовки, ниже ФИО в первом столбце и @username во втором. Файл заменит предыдущую базу. Отмена — /cancel.")
     await state.set_state(ReportFSM.waiting_for_tags_file)
+
+@dp.callback_query(F.data == "rank_tags_upload")
+async def open_tags_from_ranks(call: CallbackQuery, state: FSMContext):
+    await call.answer()
+    await state.clear()
+    await cmd_load_tags(call.message, state)
+
 
 @dp.message(ReportFSM.waiting_for_tags_file, F.document)
 async def process_tags_file(message: Message, state: FSMContext):
