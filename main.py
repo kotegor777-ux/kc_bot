@@ -15,6 +15,7 @@ from zipfile import BadZipFile
 from aiogram.exceptions import TelegramAPIError
 from salary_compare import (comparison_png, conversation_counts, crm_percentages,
                             read_totals, salary_totals, workbook)
+from rank_control import TITLE as RANK_TITLE, register_rank_control
 from rating import CONFIG, calculate_rating, counts, growth, money, summary
 from datetime import datetime, timedelta, time as datetime_time
 from zoneinfo import ZoneInfo
@@ -176,7 +177,7 @@ MENU_SECTIONS = {
         ["Отчет в группу неделя", "Результаты за месяц"],
         ["Отчет за кластер", "Собрать дневной отчет"],
     ],
-    "👥 Операторы и рейтинг": [["Анализ операторов", "Рейтинг 8 кластер"], ["Фокусировка"]],
+    "👥 Операторы и рейтинг": [["Анализ операторов", "Рейтинг 8 кластер"], ["Фокусировка", RANK_TITLE]],
     "📈 Сравнения": [["Сравнительный по ГП", "Сравнительный по ГП неделя"], ["Сравнить ЗП 1 и 2.0"]],
     "⚙️ Настройки": [["Загрузить базу тегов", "⚙️ Редактировать шаблоны"]],
 }
@@ -468,6 +469,10 @@ async def start_cmd(message: Message, state: FSMContext):
     await state.clear()
     user_sessions.pop(message.from_user.id, None)
     await message.answer("Выберите действие или тип отчета:", reply_markup=main_kb)
+
+
+register_rank_control(dp, get_tags_map, get_tag_for_fio)
+
 
 @dp.message(F.text == "Сравнить ЗП 1 и 2.0")
 async def start_salary_compare(message: Message, state: FSMContext):

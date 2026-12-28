@@ -1,0 +1,436 @@
+"""Private operator reports. Persist only reporting columns, never raw uploads."""
+import asyncio
+import io
+import json
+import logging
+import os
+import re
+import sqlite3
+import zipfile
+from collections import defaultdict
+from contextlib import closing
+from datetime import date, datetime, timedelta
+from fractions import Fraction
+
+import openpyxl
+from aiogram import F
+from aiogram.filters import Command
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from salary_compare import _counts
+
+TITLE = "📊 Управление рангами"
+GROUPS = ("17", "29", "47")
+PEERS = {"4": {"34","41","42","47"}, "5": {"11","17","29"}}
+DB = os.getenv("KC_RANK_DB", "kc_ranks.sqlite3")
+DEFAULT = dict(minimum=150, idle=30, target=3.8, gp=0)
+LOCK = asyncio.Lock()
+
+
+class Mode(StatesGroup):
+    upload = State()
+    query = State()
+    config = State()
+
+
+def db():
+    con = sqlite3.connect(DB, timeout=15)
+    con.execute("CREATE TABLE IF NOT EXISTS reports(owner INTEGER,g TEXT,d TEXT,kind TEXT,data TEXT,PRIMARY KEY(owner,g,d,kind))")
+    return con
+
+
+def parse(name, data):
+    dates = re.findall(r'\d{2}\.\d{2}\.\d{4}', name)
+    if len(dates) != 2:
+        raise ValueError("Нужны две даты в имени файла, например 01.12.2026 - 28.12.2026.xlsx")
+    start, end = [datetime.strptime(t, "%d.%m.%Y").date() for t in dates]
+    if start != end and start != end.replace(day=1):
+        return None
+    with zipfile.ZipFile(io.BytesIO(data)) as book:
+        if sum(x.file_size for x in book.infolist()) > 96*1024**2:
+            raise ValueError("Слишком большая таблица после распаковки.")
+    grouped = defaultdict(dict)
+    seen = set()
+    with closing(openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)) as book:
+        sheet = book["Проекты"] if "Проекты" in book else book.active
+        it = sheet.values
+        headers = [str(x).strip().replace("–","-") for x in next(it)]
+        required = {"ID","ФИО","Ответственный","Смен","Группа","Всего","Успешные","Категория 1-4"}
+        if not required.issubset(headers) or not ("% дозвона до человека" in headers or
+                {"Не актуальные","Перезвон"}.issubset(headers)):
+            raise ValueError("Пришлите «Зарплаты за период» с рангом, сменами и статусами.")
+        for values in it:
+            row = dict(zip(headers, values))
+            match = re.match(r"\s*(\d+)\s+группа\b", str(row["Ответственный"]), re.I)
+            if not match or not row["ID"]:
+                continue
+            g = match[1]
+            if g not in PEERS["4"] | PEERS["5"]:
+                continue
+            uid = str(row["ID"])
+            if uid in seen:
+                raise ValueError("Повтор ID внутри одного среза.")
+            seen.add(uid)
+            calls, contacts, wins = _counts(row)
+            shifts = int(row["Смен"] or 0)
+            if not shifts and not calls:
+                continue
+            rank = float(str(row["Категория 1-4"]).replace(",","."))
+            if not 1 <= rank <= 4 or not 1 <= shifts <= (end-start).days+1:
+                raise ValueError("Проверьте даты, смены и ранги.")
+            gp = str(row["Группа"]).strip().split(".")[0]
+            last = str(row.get("Последнее действие") or "")
+            grouped[g][uid] = dict(name=str(row["ФИО"]).split("(")[0].strip(), gp=gp,
+                n=shifts, points=round(rank*shifts), c=calls, d=contacts, w=wins, last=last)
+    return end.isoformat(), "day" if start==end else "month", grouped
+
+
+def save(owner, group, name, data):
+    files = {}
+    skipped = 0
+
+    def add(filename, raw):
+        nonlocal skipped
+        result = parse(filename, raw)
+        if not result:
+            skipped += 1
+            return
+        day, kind, groups = result
+        for g, ops in groups.items():
+            key = (g,day,kind)
+            if key in files and files[key] != ops:
+                raise ValueError(f"Два разных среза за {day} для группы {g}. Оставьте один.")
+            files[key] = ops
+
+    if name.lower().endswith(".zip"):
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            items = [x for x in archive.infolist() if x.filename.lower().endswith(".xlsx")
+                     and not x.filename.startswith("__MACOSX/") and not x.filename.split("/")[-1].startswith((".", "~"))]
+            if len(items)>100 or sum(x.file_size for x in items)>120*1024**2:
+                raise ValueError("Разделите архив на части до 100 таблиц и 120 МБ.")
+            for x in items:
+                add(x.filename.split("/")[-1],archive.read(x))
+    elif name.lower().endswith(".xlsx"):
+        add(name,data)
+    if not files:
+        raise ValueError("Нужны дневные XLSX или срез с первого числа месяца. Недельные файлы не подходят.")
+    with closing(db()) as con, con:
+        con.executemany("INSERT OR REPLACE INTO reports VALUES (?,?,?,?,?)",
+            [(owner,*key,json.dumps(value,ensure_ascii=False)) for key,value in files.items()])
+    included = sorted(set(k[0] for k in files if k[0] in GROUPS))
+    return (f"Группы: {', '.join(included) or 'только данные ГП'}. Для {group}: "
+            f"{sum(k[0]==group and k[2]=='day' for k in files)} дневных, "
+            f"{sum(k[0]==group and k[2]=='month' for k in files)} месячных. Пропущено периодов: {skipped}.")
+
+
+def options(owner,g,settings=None):
+    with closing(db()) as con, con:
+        if settings is not None:
+            con.execute("INSERT OR REPLACE INTO reports VALUES (?,?, '', 'cfg',?)",(owner,g,json.dumps(settings)))
+        row = con.execute("SELECT data FROM reports WHERE owner=? AND g=? AND kind='cfg'",(owner,g)).fetchone()
+        return dict(DEFAULT,**(json.loads(row[0]) if row else {}))
+
+
+def cat(points,n):
+    return min(4,(2*points+n-1)//(2*n))
+
+
+def pct(w,d):
+    return f"{100*w/d:.2f}%".replace(".",",") if d else "—"
+
+
+def margin(w,d,p):
+    # Strictly above the benchmark, including when exactly on the line.
+    return max(0,(w*p.denominator-1)//p.numerator-d), max(0,(d*p.numerator-w*p.denominator)//(p.denominator-p.numerator)+1)
+
+
+def stamp(row):
+    try:
+        return datetime.fromisoformat(row["last"])
+    except (ValueError, KeyError):
+        return None
+
+
+def load(owner,g):
+    cfg = options(owner,g)
+    with closing(db()) as con:
+        end = con.execute("SELECT max(d) FROM reports WHERE owner=? AND g=? AND kind!='cfg'",(owner,g)).fetchone()[0]
+        if not end:
+            raise ValueError("Сначала загрузите «Зарплаты» за день и с начала месяца.")
+        dt = date.fromisoformat(end)
+        start = dt.replace(day=1)
+        history = {}
+        for group, day, kind, raw in con.execute("SELECT g,d,kind,data FROM reports WHERE owner=? AND d BETWEEN ? AND ? ORDER BY d",
+                (owner,(dt-timedelta(days=90)).isoformat(),end)):
+            history[group,date.fromisoformat(day),kind] = json.loads(raw)
+    daily = {day:r for (grp,day,k),r in history.items() if grp==g and k=="day"}
+    months = {day:r for (grp,day,k),r in history.items() if grp==g and k=="month" and day>=start}
+    anchor = max(months,default=start-timedelta(days=1))
+    month = {i:x.copy() for i,x in months.get(anchor,{}).items()}
+    today = daily.get(dt,{})
+    # If the same day is in both reports never count it twice.
+    day = anchor+timedelta(days=1)
+    while day<=dt:
+        if day not in daily:
+            raise ValueError(f"Нет среза {day:%d.%m}. Добавьте его или свежий месячный файл.")
+        for i,x in daily[day].items():
+            if i not in month:
+                month[i]=x.copy()
+            else:
+                for k in ('n','points','c','w','d'):
+                    month[i][k]+=x[k]
+        day+=timedelta(days=1)
+    latest = max((stamp(x) for x in today.values() if stamp(x)),default=None)
+    totals = {}
+    def benchmark(gp,day):
+        if gp not in PEERS:
+            return None
+        key = gp,day
+        if key not in totals:
+            w=d=0
+            for grp in PEERS[gp]:
+                part=history.get((grp,day,'day'))
+                if not part:
+                    return None
+                for x in part.values():
+                    if x['gp']==gp:
+                        w+=x['w']
+                        d+=x['d']
+            totals[key]=(w,d)
+        return totals[key]
+
+    for i,x in month.items():
+        x['rank']=x['points']/x['n']
+        x['cat']=cat(x['points'],x['n'])
+        x['today']=today.get(i,{})
+        time=stamp(x['today'])
+        x['idle']=None if not time or not latest else (latest-time).total_seconds()>=60*cfg['idle']
+        x['next']=[(x['points']+r)/(x['n']+1) for r in range(1,5)]
+        x['moves']=[cat(x['points']+r,x['n']+1) for r in range(1,5)]
+        seq=[]
+        for offset in range(91):
+            day=dt-timedelta(days=offset)
+            if day not in daily:
+                break
+            if i in daily[day]:
+                seq.append((day,daily[day][i]))
+            if len(seq)==7:
+                break
+        x['seq']=seq
+        x['p']=None
+        if len(seq)!=7:
+            continue
+        x['seven']=(sum(y['w'] for _,y in seq),sum(y['d'] for _,y in seq))
+        if cfg['gp']:
+            p=Fraction(str(cfg['gp']))/100
+        else:
+            samples=[benchmark(y['gp'],day) for day,y in seq]
+            if None in samples:
+                continue
+            wins,contacts=map(sum,zip(*samples))
+            if not 0<wins<contacts:
+                continue
+            p=Fraction(wins,contacts)
+        if x['seven'][1]:
+            x['p']=p
+            x['margin']=margin(*x['seven'],p)
+    return dt,latest,cfg,month,daily,anchor
+
+
+def keyboard(g, action='', show=False, tags=False):
+    def btn(label, name, group=g, flag=False, short=False):
+        return InlineKeyboardButton(text=label,callback_data=f"rk:{group}:{name}:{int(flag)}:{int(short)}")
+    rows=[[btn(('✓ ' if v==g else '')+v,'home',v) for v in GROUPS],
+          [btn("🔴 Кого отпустить","cut"),btn("⚠️ Пограничники","edge")],
+          [btn("🛡 Запас дозвонов","safe"),btn("🔍 Поиск","find")],
+          [btn(str(i)+" кат.",str(i)) for i in range(1,5)],
+          [btn("📈 Динамика","trend"),btn("📊 Доля звонков","share")],
+          [btn("📥 Загрузить срез / ZIP","upload"),btn("⚙️ Настройки","cfg")]]
+    if action in ('cut','edge','safe','1','2','3','4'):
+        controls=[btn('С цифрами' if tags else 'Только теги',action,g,show,not tags)]
+        if action=='cut':
+            controls.append(btn('Скрыть неактивных' if show else 'Включить неактивных',action,g,not show,tags))
+        rows.insert(0,controls)
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def daily_line(x):
+    y=x['today']
+    if not y:
+        return 'нет в дневном срезе'
+    flag={None:"нет времени",True:"пауза",False:""}[x['idle']]
+    time=stamp(y)
+    return f"{y['c']} зв. / {y['w']} усп. / {pct(y['w'],y['d'])} " + (time.strftime('%H:%M') if time else '') + ' '+flag
+
+
+def reserve(x):
+    if not x['p']:
+        if 'seven' not in x:
+            return f"в непрерывной истории {len(x['seq'])}/7 смен"
+        w,d=x['seven']
+        return f"{pct(w,d)} · "+("нужна средняя ГП" if d else "нет дозвонов")
+    left,need=x['margin']
+    w,d=x['seven']
+    return (f"{w}/{d} = {pct(w,d)} · ГП {float(x['p'])*100:.3f}% · запас {left} дозв."
+            + (f" · нужно {need} успешных подряд" if need else ''))
+
+
+def report(owner,g,action,show,tags,lookup,query=''):
+    dt,latest,cfg,month,daily,anchor=load(owner,g)
+    lines=[f"Группа {g} · 01–{dt:%d.%m.%Y}"+(latest.strftime(' · срез %H:%M') if latest else '')]
+    if dt==anchor and any(i in month and (x['c']>month[i]['c'] or
+            (stamp(x) and stamp(month[i]) and stamp(x)>stamp(month[i]))) for i,x in daily.get(dt,{}).items()):
+        lines.append('Дневной срез новее месячного. Для актуальных категорий обновите месячный файл.')
+    if dt not in daily:
+        lines.append('Нет дневного среза на последнюю дату.')
+    elif set(daily[dt])-set(month):
+        lines.append('В дневном срезе есть новые ID. Обновите месячный файл.')
+    if anchor<dt:
+        lines.append('Ранги дополнены из дневных файлов. Сверяйте с месячным срезом.')
+    if action in ('safe','find','edge'):
+        lines.append('До средней ГП, не прогноз потери ранга. '+(
+            f"Порог вручную {cfg['gp']}%." if cfg['gp'] else "ГП по группам направления за даты 7 смен."))
+    if action=='share':
+        for title,items in [('За месяц',month.values()),('За день по месячному рангу',[x for x in month.values() if x['today']])]:
+            sums=[sum((x if title=='За месяц' else x['today'])['c'] for x in items if x['cat']==k) for k in range(1,5)]
+            lines.append(title)
+            lines.extend(f"{k} кат. · {v} из {sum(sums)} · {pct(v,sum(sums))}" for k,v in enumerate(sums,1))
+        return lines
+    if action=='trend':
+        lines.append('Доля звонков 1-го ранга по дням (ранг смены)')
+        for day,ops in sorted(daily.items()):
+            if day.month!=dt.month:
+                continue
+            total=sum(x['c'] for x in ops.values())
+            first=sum(x['c'] for x in ops.values() if x['points']==1)
+            lines.append(f"{day:%d.%m} · {first}/{total} · {pct(first,total)}")
+        return lines if dt in daily else lines+['Загрузите дневные файлы.']
+    if action=='cut':
+        if not latest:
+            raise ValueError("Нужен дневной срез с временем последнего действия.")
+        lines.append(f"3–4 кат. · от {cfg['minimum']} звонков · до {cfg['target']}% включительно. Пауза от {cfg['idle']} мин относительно среза. Статус смены уточните.")
+    if action=='edge':
+        lines.append('Переход за следующую смену или расстояние до границы ≤ 0,10. Прогноз по рангу следующей смены.')
+    results=[]
+    for uid,x in month.items():
+        name=x['name']
+        tag=lookup(name) or name.split()[0]
+        if tag and tag!=name and re.fullmatch(r'[A-Za-z0-9_]{5,32}',tag):
+            tag='@'+tag
+        if not tag.startswith('@'):
+            tag=name.split()[0]
+        key=(x['rank'],name)
+        line=f"{tag} · {x['rank']:.2f} · {daily_line(x)}"
+        y=x['today']
+        if action=='cut':
+            if x['cat']<3 or not y or y['c']<cfg['minimum'] or not y['d'] or (not show and x['idle'] is not False):
+                continue
+            rate=100*y['w']/y['d']
+            if rate>cfg['target']:
+                continue
+            key=(-x['cat'],rate,-y['c'])
+        elif action=='edge':
+            moves=[f"{i} → {v:.2f} (кат. {k})" for i,(v,k) in enumerate(zip(x['next'],x['moves']),1) if k!=x['cat']]
+            if not moves and min(abs(x['rank']-v) for v in (1.5,2.5,3.5))>0.100001:
+                continue
+            line+='\n'+(' · '.join(moves) or 'За одну смену категория сохранится')+'\n'+reserve(x)
+        elif action=='safe':
+            key=(x.get('margin',(float('inf'),))[0],name)
+            line=f"{tag} · {x['rank']:.2f} · {reserve(x)}"
+        elif action=='find':
+            q=query.strip().casefold().lstrip('@')
+            if not q or not (q in name.casefold() or q==tag.casefold().lstrip('@') or uid==q):
+                continue
+            line=(f"{name} · {tag} · ID {uid}\nКат. {x['cat']} · ранг {x['rank']:.2f} · {x['n']} смен · {x['c']} зв. · {pct(x['w'],x['d'])}"
+                  f"\nЗа день: {daily_line(x)}\n7 смен: {reserve(x)}\nРанг смены → средний: "
+                  +' / '.join(f"{i} → {v:.2f}" for i,v in enumerate(x['next'],1))
+                  +'\nПоследние смены (дата / ранг): '+', '.join(f"{day:%d.%m} / {y['points']}" for day,y in x['seq']))
+        elif str(x['cat'])!=action:
+            continue
+        results.append((key,tag if tags else line))
+    if not results:
+        return lines+['Нет совпадений по фильтру.']
+    items=[s for _,s in sorted(results)]
+    if tags:
+        return [' '.join(items)]
+    label={'cut':'Кандидаты','edge':'Пограничники','safe':'Запас без успешных','find':'Операторы'}.get(action,action+' категория')
+    return lines+[f"{label} · {len(items)}"]+items
+
+
+def register_rank_control(dp,get_tags,resolve):
+    async def send(message,owner,g,action,show=False,tags=False,query=''):
+        mapping=get_tags()
+        try:
+            lines=await asyncio.to_thread(report,owner,g,action,show,tags,lambda name:resolve(name,mapping),query)
+        except ValueError as exc:
+            lines=[str(exc)]
+        chunk=''
+        for line in lines:
+            if len(chunk)+len(line)>3400:
+                await message.answer(chunk)
+                chunk=''
+            chunk+=line+'\n'
+        await message.answer(chunk,reply_markup=keyboard(g,action,show,tags))
+
+    @dp.message(Command("ranks"))
+    @dp.message(F.text==TITLE)
+    async def enter(message,state):
+        await state.clear()
+        await message.answer("Управление рангами · выберите группу или загрузите срезы.",reply_markup=keyboard("47"))
+
+    @dp.callback_query(F.data.startswith("rk:"))
+    async def choose(call,state):
+        await call.answer()
+        _,g,action,show,tags=call.data.split(':')
+        if g not in GROUPS:
+            return
+        await state.clear()
+        owner=call.from_user.id
+        if action in ('upload','find','cfg'):
+            await state.set_state(dict(upload=Mode.upload,find=Mode.query,cfg=Mode.config)[action])
+            await state.update_data(rank_group=g)
+            cfg=options(owner,g)
+            prompt=dict(upload="Отправьте XLSX с начала месяца и дневные «Зарплаты» по одному или ZIP. Две даты в имени. Срез группы за ту же дату заменяется целиком. Для 7 смен нужны все дни, включая выходные. Недельные файлы пропускаются. Теги — через «Настройки» главного меню.",
+                find="Введите фамилию, ID или @тег.",
+                cfg=f"Отправьте четыре числа через пробел: минимум звонков, порог конверсии %, пауза в минутах, средняя ГП % (0 — авто по полным группам 34/41/42/47 или 11/17/29).\nСейчас: {cfg['minimum']} {cfg['target']} {cfg['idle']} {cfg['gp']}")[action]
+            await call.message.answer(f"Группа {g}. "+prompt,reply_markup=keyboard(g))
+        elif action=='home':
+            await call.message.answer("Группа "+g,reply_markup=keyboard(g))
+        else:
+            await send(call.message,owner,g,action,show=='1',tags=='1')
+
+    @dp.message(Mode.upload,F.document)
+    async def upload(message,state):
+        g=(await state.get_data())['rank_group']
+        try:
+            if (message.document.file_size or 0)>20*1024**2:
+                raise ValueError("Разделите файлы на части до 20 МБ.")
+            async with LOCK:
+                data=await message.bot.download(message.document)
+                text=await asyncio.to_thread(save,message.from_user.id,g,message.document.file_name or '',data.read())
+        except ValueError as exc:
+            text="Не сохранено. "+str(exc)[:240]
+        except Exception:
+            logging.exception("Ошибка импорта рангов")
+            text="Ошибка загрузки. Проверьте XLSX или ZIP и повторите."
+        await message.answer(text+"\nМожно отправить ещё файл или выбрать отчёт.",reply_markup=keyboard(g))
+
+    @dp.message(Mode.query,F.text)
+    async def search(message,state):
+        g=(await state.get_data())['rank_group']
+        await send(message,message.from_user.id,g,'find',query=message.text)
+
+    @dp.message(Mode.config,F.text)
+    async def configure(message,state):
+        g=(await state.get_data())['rank_group']
+        try:
+            a,b,c,d=message.text.replace(',','.').replace('%','').split()
+            cfg=dict(minimum=int(a),target=float(b),idle=int(c),gp=float(d))
+            if not (0<=cfg['minimum']<=50000 and 0<=cfg['target']<=100 and 1<=cfg['idle']<=1440 and 0<=cfg['gp']<100):
+                raise ValueError
+        except ValueError:
+            await message.answer("Пример: 150 3,8 30 3,58")
+            return
+        options(message.from_user.id,g,cfg)
+        await state.clear()
+        await message.answer("Настройки сохранены для группы "+g,reply_markup=keyboard(g))

@@ -1,0 +1,71 @@
+import io
+import tempfile
+import unittest
+from fractions import Fraction
+from unittest.mock import patch
+from zipfile import ZipFile
+
+import openpyxl
+import rank_control as rc
+
+
+def sheet(calls=100, rank=1, groups=(47,34,41,42)):
+    wb = openpyxl.Workbook()
+    tab = wb.active
+    tab.append(['ID','ФИО','Группа','Ответственный','Всего','Успешные','Не актуальные',
+                'Перезвон','Смен','Категория 1-4','Последнее действие'])
+    for g in groups:
+        tab.append([g,'Тест Имя','4. Солянка прочее',f'{g} Группа',calls,
+                    5 if g==47 else 3,calls-15 if g==47 else calls-13,0,1,rank,'2026-12-08 12:00:00'])
+    buf=io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+class TestRanks(unittest.TestCase):
+    def setUp(self):
+        tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        p=patch.object(rc,'DB',tmp.name+'/r.sqlite')
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_exact(self):
+        self.assertEqual(rc.margin(4,90,Fraction(1,25)),(9,0))
+        self.assertEqual(rc.margin(4,100,Fraction(1,25)),(0,1))
+        self.assertEqual([rc.cat(x,2) for x in range(2,9)], [1,1,2,2,3,3,4])
+
+    def test_upload_and_reports(self):
+        raw=sheet()
+        archive=io.BytesIO()
+        with ZipFile(archive,'w') as z:
+            for d in range(1,9):
+                if d!=4:
+                    z.writestr(f'{d:02}.12.2026 - {d:02}.12.2026.xlsx',raw)
+            z.writestr('04.12.2026 - 04.12.2026.xlsx',sheet(groups=(34,41,42)))
+            z.writestr('07.12.2026 - 13.12.2026.xlsx',raw)
+        # No record for the whole group means missing data, not a day off.
+        rc.save(7,'47','a.zip',archive.getvalue())
+        with self.assertRaises(ValueError):
+            rc.load(7,'47')
+        filename='04.12.2026 - 04.12.2026.xlsx'
+        rc.save(7,'47',filename,raw)
+        rc.save(7,'47',filename,raw)
+        x=rc.load(7,'47')[3]['47']
+        self.assertEqual((x['n'],x['seven'],x['p']),(8,(35,630),Fraction(14,360)))
+        with self.assertRaises(ValueError):
+            rc.load(8,'47')
+        rc.save(7,'47','08.12.2026 - 08.12.2026.xlsx',sheet(200,4))
+        self.assertEqual(rc.load(7,'47')[3]['47']['c'],900)
+        for action in ('safe','trend','cut','edge','find','share','1','2','3','4'):
+            self.assertTrue(rc.report(7,'47',action,True,False,lambda n:'@tester','@tester'))
+        rc.options(7,'47',dict(gp=3.58))
+        self.assertEqual(rc.load(7,'47')[3]['47']['p'],Fraction(358,10000))
+
+    def test_no_double_count(self):
+        rc.save(1,'47','01.12.2026 - 08.12.2026.xlsx',sheet(200,3))
+        rc.save(1,'47','08.12.2026 - 08.12.2026.xlsx',sheet(200,3))
+        x=rc.load(1,'47')[3]['47']
+        self.assertEqual(x['c'],200)
+        self.assertIsNone(x['p'])
+        self.assertEqual(rc.report(1,'47','cut',False,True,lambda n:'@tester'),['@tester'])
