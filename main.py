@@ -629,6 +629,8 @@ def fmt_int_space(val) -> str:
 def fmt_pct_comma(val) -> str:
     return f"{val:.2f}%".replace(".", ",") if pd.notna(val) else "—"
 
+ZAKHOD_TARGET = 80
+
 def generate_zakhod_report_text(df_raw: pd.DataFrame, target_group: str, *, focus=False):
     df = df_raw.copy()
     df.columns = [str(c).strip() for c in df.columns]
@@ -654,8 +656,10 @@ def generate_zakhod_report_text(df_raw: pd.DataFrame, target_group: str, *, focu
 
     def parse_op_pct(row):
         if col_zakhod_pct and pd.notnull(row[col_zakhod_pct]):
-            val = clean_num_val(row[col_zakhod_pct])
-            return percent_value(row[col_zakhod_pct])
+            raw = row[col_zakhod_pct]
+            val = clean_num_val(raw, float("nan"))
+            if pd.notna(val):
+                return val if val > 1 or "%" in str(raw) else val * 100
         eval_calls = row["calls_num"] - row["not_eval_num"]
         return (row["zakhod_num"] / eval_calls * 100) if eval_calls > 0 else 0.0
 
@@ -751,9 +755,9 @@ def generate_zakhod_report_text(df_raw: pd.DataFrame, target_group: str, *, focu
                 )
             lines.append("")
 
-        df_low = df_target[((df_target["calls_num"] - df_target["not_eval_num"]) > 0) & (df_target["op_pct"] < 50.0)].sort_values(by="op_pct", ascending=True)
+        df_low = df_target[((df_target["calls_num"] - df_target["not_eval_num"]) > 0) & (df_target["op_pct"] < ZAKHOD_TARGET)].sort_values(by="op_pct", ascending=True)
         if not df_low.empty:
-            lines.append("⚠️ <b>ЗОНА ВНИМАНИЯ</b> (тянут процент группы вниз — срочно исправляем):")
+            lines.append(f"⚠️ <b>ЗОНА ВНИМАНИЯ · заходы ниже {ZAKHOD_TARGET}% · {len(df_low)} чел.</b>")
             for _, row in df_low.iterrows():
                 lines.append(
                     f"🔻 <b>{row['short_name']}</b>: <b>{fmt_pct_comma(row['op_pct'])}</b> "
@@ -2641,7 +2645,7 @@ async def choose_focus(call: CallbackQuery, state: FSMContext):
             if key=="rating" and len(item)>3:
                 image,text=rating_focus(item[3],period,source,plan_source)
             if key=="zakhod":
-                text += f"\n\n🔮 Цели до {focus_deadline(plan_source or source, period)}: удерживать общий показатель не ниже 80%, индивидуально вывести операторов ниже 75% к 80% и закрепить результат повторной проверкой звонков."
+                text += f"\n\n🔮 Цели до {focus_deadline(plan_source or source, period)}: удерживать общий показатель не ниже 80%, помочь каждому оператору ниже 80% достичь цели и закрепить результат повторной проверкой звонков."
             if image:
                 await answer_report_card(call.message, image, text, filename=f"focus-{key}.png")
             else:
@@ -2697,9 +2701,9 @@ def focus_zakhod(frame, period, source):
     text = [f"{period} · {source}", f"47 группа · {groups.index(target) + 1}-е место из {len(groups)} · "
             f"{fmt_pct_comma(target['pct'])} ({fmt_int_space(target['zakhod'])} из {fmt_int_space(target['eval_calls'])} оц.)",
             f"До лидера {max(0, groups[0]['pct'] - target['pct']):.2f} п. п. · до цели 80% {max(0, 80 - target['pct']):.2f} п. п."]
-    priority = operators[operators["op_pct"].lt(80)].head(10)
+    priority = operators[operators["op_pct"].lt(ZAKHOD_TARGET)]
     if not priority.empty and name_column:
-        text.append("\nКого подтянуть в первую очередь")
+        text.append(f"\nЗаходы ниже {ZAKHOD_TARGET}% · {len(priority)} чел.")
         for place, (_, row) in enumerate(priority.iterrows(), 1):
             text.append(f"{place}. {clean_fio_string(row[name_column])} · {fmt_pct_comma(row['op_pct'])} "
                         f"({fmt_int_space(row['zakhod_num'])} из {fmt_int_space(row['evaluated'])} оц.)")
