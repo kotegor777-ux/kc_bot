@@ -291,7 +291,7 @@ def keyboard(g, action='', show=False, tags=False):
     if action in ('cut','cut34','edge','safe','1','2','3','4'):
         controls=[btn('С цифрами' if tags else 'Только теги',action,g,show,not tags)]
         if action in ('cut','cut34'):
-            controls.append(btn('Все ранги' if action=='cut34' else 'Только 3–4', 'cut' if action=='cut34' else 'cut34',g,show,tags))
+            controls.append(btn('Добавить пограничных 2 → 3' if action=='cut34' else 'Только 3–4', 'cut' if action=='cut34' else 'cut34',g,show,tags))
             controls.append(btn('Скрыть неактивных' if show else 'Включить неактивных',action,g,not show,tags))
         rows.insert(0,controls)
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -351,7 +351,7 @@ def report(owner,g,action,show,tags,lookup,query=''):
     if action in ('cut','cut34'):
         if not daily.get(dt):
             raise ValueError(f"Пришлите дневной срез за {dt:%d.%m.%Y}.")
-        scope = 'Все категории' if action=='cut' else '3–4 категории'
+        scope = '3–4 категории и пограничные 2 → 3' if action=='cut' else '3–4 категории'
         lines.append(f"{scope} · конверсия до {cfg['target']}% включительно · любой объём. "
                      f"Пауза от {cfg['idle']} мин относительно среза. Статус смены уточните.")
     if action=='edge':
@@ -370,13 +370,16 @@ def report(owner,g,action,show,tags,lookup,query=''):
         if action in ('cut','cut34'):
             if not y or not y['d'] or (not show and x['idle'] is True):
                 continue
-            if action=='cut34' and x['cat']<3:
+            # Only the lower-performance boundary of category 2 matters here.
+            at_risk = x['cat']==2 and (x['rank']>=2.4 or max(x['moves'])>=3)
+            if x['cat']<3 and not (action=='cut' and at_risk):
                 continue
             rate=100*y['w']/y['d']
             if rate>cfg['target']:
                 continue
             early = y['c'] < cfg['minimum']
-            line=f"Кат. {x['cat']} · {line.rstrip()}"
+            category = '2 (риск перехода в 3)' if at_risk else str(x['cat'])
+            line=f"Кат. {category} · {line.rstrip()}"
             if early:
                 line += f" (пока не достиг {cfg['minimum']} звонков)"
             key=(early,-x['cat'],rate,-y['c'],name)

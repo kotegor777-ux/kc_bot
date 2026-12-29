@@ -90,7 +90,7 @@ class TestRanks(unittest.TestCase):
         self.assertEqual(rc.load(1,'47')[3]['47']['c'],100)
 
     def test_low_conversion_mark(self):
-        rc.save(1,'47','01.12.2026 - 08.12.2026.xlsx',sheet(500))
+        rc.save(1,'47','01.12.2026 - 08.12.2026.xlsx',sheet(500,2))
         def report(action='cut'):
             return '\n'.join(rc.report(1,'47',action,False,False,lambda n:'@tester'))
         for calls in (149,150):
@@ -136,3 +136,21 @@ class TestRanks(unittest.TestCase):
             self.assertEqual(rc.load(1,'47')[3]['47']['today']['c'],159)
             await bot.session.close()
         asyncio.run(run())
+
+    def test_cut_only_lower_boundary_of_second_category(self):
+        rc.save(1,'47','01.12.2026 - 08.12.2026.xlsx',sheet(500,2))
+        rc.save(1,'47','08.12.2026.xlsx',sheet(149))
+        data=rc.load(1,'47')
+        x=data[3]['47']
+        with patch.object(rc,'load',return_value=data):
+            for points,n,visible in [(15,10,False),(16,10,False),(20,10,False),
+                                     (47,20,False),(48,20,True),(25,10,True),
+                                     (7,3,True),(3,1,True),(4,1,True)]:
+                x.update(rank=points/n,cat=rc.cat(points,n),
+                         moves=[rc.cat(points+r,n+1) for r in range(1,5)])
+                for action in ('cut','cut34'):
+                    for tags in (True,False):
+                        lines=rc.report(1,'47',action,False,tags,lambda n:'@tester')
+                        self.assertEqual('@tester' in ' '.join(lines),
+                                         visible and (action=='cut' or x['cat']>=3),
+                                         (points,n,action,tags))
