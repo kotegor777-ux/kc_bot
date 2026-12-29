@@ -88,3 +88,51 @@ class TestRanks(unittest.TestCase):
             z.writestr('report (1).xlsx',sheet())
         self.assertIn('report (1)',rc.save(1,'47','history (2).zip',buf.getvalue()))
         self.assertEqual(rc.load(1,'47')[3]['47']['c'],100)
+
+    def test_low_conversion_mark(self):
+        rc.save(1,'47','01.12.2026 - 08.12.2026.xlsx',sheet(500))
+        def report(action='cut'):
+            return '\n'.join(rc.report(1,'47',action,False,False,lambda n:'@tester'))
+        for calls in (149,150):
+            rc.save(1,'47','08.12.2026.xlsx',sheet(calls))
+            self.assertIn('@tester',report())
+            self.assertEqual('(пока не достиг 150 звонков)' in report(),calls<150)
+            self.assertNotIn('@tester',report('cut34'))
+        rc.save(1,'47','08.12.2026.xlsx',sheet(100))
+        self.assertNotIn('@tester',report())
+
+    def test_album_and_missing_dates(self):
+        import asyncio
+        from aiogram import Bot, Dispatcher
+        from aiogram.types import Update
+        from unittest.mock import AsyncMock
+
+        async def run():
+            bot=Bot('12345:ABCD')
+            bot.session.make_request=AsyncMock(return_value=True)
+            bot.download=AsyncMock(side_effect=lambda fid:io.BytesIO(sheet(150+int(fid))))
+            dp=Dispatcher()
+            rc.register_rank_control(dp,dict,lambda n,t:n)
+            async def post(i,text=None,name=None,callback=None):
+                user=dict(id=1,is_bot=False,first_name='Test')
+                msg={'from':user,'message_id':i,'date':1700000000,'chat':dict(id=1,type='private'),'text':text}
+                if name:
+                    msg.update(media_group_id='batch' if i<6 else None,
+                               document=dict(file_name=name,file_id=str(i),file_unique_id=str(i)))
+                args={'message':msg}
+                if callback:
+                    args={'callback_query':{'id':str(i),'from':user,'chat_instance':'1','message':msg,'data':callback}}
+                await dp.feed_update(bot,Update(update_id=i,**args))
+            await post(1,'/ranks')
+            await asyncio.gather(post(2,name='01.12.2026 - 08.12.2026 (1).xlsx'),
+                                 post(3,name='08.12.2026 (2).xlsx'),
+                                 post(5,name='b.xlsx'),post(4,name='a.xlsx'))
+            self.assertEqual(rc.load(1,'47')[3]['47']['today']['c'],153)
+            await post(6,'06.12.2026')
+            await post(7,'07.12.2026')
+            self.assertEqual([x.args[0] for x in bot.download.await_args_list],['2','3','4','5'])
+            await post(8,callback='rk:47:cut:0:0')
+            await post(9,name='08.12.2026.xlsx')
+            self.assertEqual(rc.load(1,'47')[3]['47']['today']['c'],159)
+            await bot.session.close()
+        asyncio.run(run())

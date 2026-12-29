@@ -15,7 +15,7 @@ from fractions import Fraction
 
 import openpyxl
 from aiogram import F
-from aiogram.filters import Command
+from aiogram.filters import Command, StateFilter
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from salary_compare import _counts
@@ -286,11 +286,12 @@ def keyboard(g, action='', show=False, tags=False):
           [btn("🛡 Запас дозвонов","safe"),btn("🔍 Поиск","find")],
           [btn(str(i)+" кат.",str(i)) for i in range(1,5)],
           [btn("📈 Динамика","trend"),btn("📊 Доля звонков","share")],
-          [btn("📥 Загрузить срез / ZIP","upload"),btn("⚙️ Настройки","cfg")],
+          [btn("📥 Загрузить Excel / ZIP","upload"),btn("⚙️ Настройки","cfg")],
           [InlineKeyboardButton(text="🏷 Загрузить базу тегов",callback_data="rank_tags_upload")]]
-    if action in ('cut','edge','safe','1','2','3','4'):
+    if action in ('cut','cut34','edge','safe','1','2','3','4'):
         controls=[btn('С цифрами' if tags else 'Только теги',action,g,show,not tags)]
-        if action=='cut':
+        if action in ('cut','cut34'):
+            controls.append(btn('Все ранги' if action=='cut34' else 'Только 3–4', 'cut' if action=='cut34' else 'cut34',g,show,tags))
             controls.append(btn('Скрыть неактивных' if show else 'Включить неактивных',action,g,not show,tags))
         rows.insert(0,controls)
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -347,10 +348,12 @@ def report(owner,g,action,show,tags,lookup,query=''):
             first=sum(x['c'] for x in ops.values() if x['points']==1)
             lines.append(f"{day:%d.%m} · {first}/{total} · {pct(first,total)}")
         return lines if dt in daily else lines+['Загрузите дневные файлы.']
-    if action=='cut':
-        if not latest:
-            raise ValueError("Нужен дневной срез с временем последнего действия.")
-        lines.append(f"3–4 кат. · от {cfg['minimum']} звонков · до {cfg['target']}% включительно. Пауза от {cfg['idle']} мин относительно среза. Статус смены уточните.")
+    if action in ('cut','cut34'):
+        if not daily.get(dt):
+            raise ValueError(f"Пришлите дневной срез за {dt:%d.%m.%Y}.")
+        scope = 'Все категории' if action=='cut' else '3–4 категории'
+        lines.append(f"{scope} · конверсия до {cfg['target']}% включительно · любой объём. "
+                     f"Пауза от {cfg['idle']} мин относительно среза. Статус смены уточните.")
     if action=='edge':
         lines.append('Переход за следующую смену или расстояние до границы ≤ 0,10. Прогноз по рангу следующей смены.')
     results=[]
@@ -364,13 +367,19 @@ def report(owner,g,action,show,tags,lookup,query=''):
         key=(x['rank'],name)
         line=f"{tag} · {x['rank']:.2f} · {daily_line(x)}"
         y=x['today']
-        if action=='cut':
-            if x['cat']<3 or not y or y['c']<cfg['minimum'] or not y['d'] or (not show and x['idle'] is not False):
+        if action in ('cut','cut34'):
+            if not y or not y['d'] or (not show and x['idle'] is True):
+                continue
+            if action=='cut34' and x['cat']<3:
                 continue
             rate=100*y['w']/y['d']
             if rate>cfg['target']:
                 continue
-            key=(-x['cat'],rate,-y['c'])
+            early = y['c'] < cfg['minimum']
+            line=f"Кат. {x['cat']} · {line.rstrip()}"
+            if early:
+                line += f" (пока не достиг {cfg['minimum']} звонков)"
+            key=(early,-x['cat'],rate,-y['c'],name)
         elif action=='edge':
             moves=[f"{i} → {v:.2f} (кат. {k})" for i,(v,k) in enumerate(zip(x['next'],x['moves']),1) if k!=x['cat']]
             if not moves and min(abs(x['rank']-v) for v in (1.5,2.5,3.5))>0.100001:
@@ -395,7 +404,7 @@ def report(owner,g,action,show,tags,lookup,query=''):
     items=[s for _,s in sorted(results)]
     if tags:
         return [' '.join(items)]
-    label={'cut':'Кандидаты','edge':'Пограничники','safe':'Запас без успешных','find':'Операторы'}.get(action,action+' категория')
+    label={'cut':'Проседающие','cut34':'Проседающие','edge':'Пограничники','safe':'Запас без успешных','find':'Операторы'}.get(action,action+' категория')
     return lines+[f"{label} · {len(items)}"]+items
 
 
@@ -418,7 +427,9 @@ def register_rank_control(dp,get_tags,resolve):
     @dp.message(F.text==TITLE)
     async def enter(message,state):
         await state.clear()
-        await message.answer("Управление рангами · выберите группу или загрузите срезы.",reply_markup=keyboard("47"))
+        await state.set_state(Mode.upload)
+        await state.update_data(rank_group="47")
+        await message.answer("Управление рангами · группа 47. Выберите группу или отправьте месячный и дневной XLSX прямо сюда, по одному или несколько сразу.",reply_markup=keyboard("47"))
 
     @dp.callback_query(F.data.startswith("rk:"))
     async def choose(call,state):
@@ -426,76 +437,129 @@ def register_rank_control(dp,get_tags,resolve):
         _,g,action,show,tags=call.data.split(':')
         if g not in GROUPS:
             return
-        await state.clear()
+        if (await state.get_data()).get("rank_group") != g:
+            await state.clear()
+        await state.set_state(Mode.upload)
+        await state.update_data(rank_group=g)
         owner=call.from_user.id
         if action in ('upload','find','cfg'):
             await state.set_state(dict(upload=Mode.upload,find=Mode.query,cfg=Mode.config)[action])
             await state.update_data(rank_group=g)
             cfg=options(owner,g)
-            prompt=dict(upload="Отправьте XLSX с начала месяца и дневные «Зарплаты» по одному или ZIP. Номера копий (1), (2) допустимы. В имени или подписи к XLSX укажите день либо обе даты с годом. Срез группы за ту же дату заменяется целиком. Для 7 смен нужны все дни, включая выходные. Недельные файлы пропускаются. Теги — через «Настройки» главного меню.",
+            prompt=dict(upload="Отправьте XLSX с начала месяца и дневные «Зарплаты» по одному, несколько сразу или в ZIP. Номера копий (1), (2) допустимы. В имени или подписи к XLSX укажите день либо обе даты с годом. Срез группы за ту же дату заменяется целиком. Для 7 смен нужны все дни, включая выходные. Недельные файлы пропускаются. Теги — через «Настройки» главного меню.",
                 find="Введите фамилию, ID или @тег.",
-                cfg=f"Отправьте четыре числа через пробел: минимум звонков, порог конверсии %, пауза в минутах, средняя ГП % (0 — авто по полным группам 34/41/42/47 или 11/17/29).\nСейчас: {cfg['minimum']} {cfg['target']} {cfg['idle']} {cfg['gp']}")[action]
+                cfg=f"Отправьте четыре числа через пробел: порог пометки по звонкам (не фильтр), порог конверсии %, пауза в минутах, средняя ГП % (0 — авто по полным группам 34/41/42/47 или 11/17/29).\nСейчас: {cfg['minimum']} {cfg['target']} {cfg['idle']} {cfg['gp']}")[action]
             await call.message.answer(f"Группа {g}. "+prompt,reply_markup=keyboard(g))
         elif action=='home':
             await call.message.answer("Группа "+g,reply_markup=keyboard(g))
         else:
             await send(call.message,owner,g,action,show=='1',tags=='1')
 
-    async def import_document(message,state,file_id,name):
-        g=(await state.get_data())['rank_group']
+    # Keep only Telegram references, never spreadsheet bytes in the FSM.
+    albums = {}
+    locks = defaultdict(asyncio.Lock)
+
+    async def import_document(message,g,file_id,name):
         try:
             async with LOCK:
                 data=await message.bot.download(file_id)
-                text=await asyncio.to_thread(save,message.from_user.id,g,name,data.read())
-        except PeriodError as exc:
-            await state.update_data(pending_rank_file=file_id)
-            await message.answer(f"{exc} Пришлите дату для этого файла (28.12.2026) или период "
-                                 "(01.12.2026 - 28.12.2026). Повторно отправлять файл не нужно.")
-            return
+                return True, await asyncio.to_thread(save,message.from_user.id,g,name,data.read())
         except ValueError as exc:
-            text="Не сохранено. "+str(exc)[:240]
+            return False, "Не сохранено. "+str(exc)[:180]
         except Exception:
             logging.exception("Ошибка импорта рангов")
-            text="Ошибка загрузки. Проверьте XLSX или ZIP и повторите."
-        else:
-            await state.update_data(pending_rank_file=None)
-        await message.answer(text+"\nМожно отправить ещё файл или выбрать отчёт.",reply_markup=keyboard(g))
+            return False, "Не удалось загрузить файл. Проверьте формат XLSX или ZIP."
 
-    @dp.message(Mode.upload,F.document)
+    def prompt(queue):
+        return (f"Уточните период для «{queue[0][1]}». Осталось файлов: {len(queue)}. "
+                "Напишите день 28.12.2026 или диапазон 01.12.2026 - 28.12.2026. "
+                "Повторно отправлять файл не нужно. Чтобы пропустить его, напишите «пропустить».")
+
+    rank_states = StateFilter(Mode.upload,Mode.query,Mode.config)
+
+    @dp.message(rank_states,F.document)
     async def upload(message,state):
-        doc=message.document
-        await state.update_data(pending_rank_file=None)
-        if (doc.file_size or 0)>20*1024**2:
-            await message.answer("Разделите файлы на части до 20 МБ.")
+        owner=message.from_user.id
+        g=(await state.get_data()).get("rank_group")
+        if g not in GROUPS:
             return
-        name=clean_filename(doc.file_name or "report.xlsx")
-        if name.lower().endswith(".xlsx"):
+        batch=[message]
+        if message.media_group_id:
+            key=(owner,g,message.media_group_id)
+            if key in albums:
+                albums[key].append(message)
+                return
+            albums[key]=batch
             try:
-                period(name)
-            except PeriodError:
-                name=(message.caption or "")+".xlsx"
-                try:
-                    period(name)
-                except PeriodError:
-                    await state.update_data(pending_rank_file=doc.file_id)
-                    await message.answer(f"Уточните период для «{doc.file_name or 'Excel'}». "
-                                         "Напишите день 28.12.2026 или диапазон 01.12.2026 - 28.12.2026. "
-                                         "Повторно отправлять файл не нужно.")
-                    return
-        await import_document(message,state,doc.file_id,name)
+                await asyncio.sleep(0.8)
+            finally:
+                albums.pop(key,None)
+        async with locks[owner]:
+            context=await state.get_data()
+            if context.get('rank_group')!=g:
+                await message.answer("Группа изменилась. Отправьте файлы ещё раз в нужной группе.")
+                return
+            pending=context.get('pending_rank_files',[])
+            notes=[]
+            for item in sorted(batch,key=lambda m:m.message_id):
+                doc=item.document
+                name=clean_filename(doc.file_name or "report.xlsx")
+                label=name[:80]
+                if (doc.file_size or 0)>20*1024**2:
+                    notes.append(f"{label} · больше 20 МБ")
+                    continue
+                if not name.lower().endswith(('.xlsx','.zip')):
+                    if doc.mime_type=='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet':
+                        name+='.xlsx'
+                    else:
+                        notes.append(f"{label} · нужен XLSX или ZIP")
+                        continue
+                if name.lower().endswith('.xlsx'):
+                    try:
+                        period(name)
+                    except PeriodError:
+                        name=(item.caption or "")+".xlsx"
+                        try:
+                            period(name)
+                        except PeriodError:
+                            pending.append((doc.file_id,label))
+                            continue
+                ok,text=await import_document(item,g,doc.file_id,name)
+                notes.append(f"{'✅' if ok else '❌'} {label} · {text[:225]}")
+            if (await state.get_data()).get('rank_group')==g:
+                await state.set_state(Mode.upload)
+                await state.update_data(pending_rank_files=pending)
+            if pending:
+                notes.append(prompt(pending))
+            else:
+                notes.append("Можно отправить ещё файлы или выбрать отчёт.")
+            await message.answer("\n".join(notes),reply_markup=keyboard(g))
 
     @dp.message(Mode.upload,F.text)
     async def date_reply(message,state):
-        pending=(await state.get_data()).get('pending_rank_file')
-        if not pending:
-            await message.answer("Пришлите файл XLSX или ZIP.")
-            return
-        try:
-            period(message.text)
-        except PeriodError as exc:
-            await message.answer(f"{exc} Пример: 28.12.2026 или 01.12.2026 - 28.12.2026.")
-            return
-        await import_document(message,state,pending,message.text+".xlsx")
+        async with locks[message.from_user.id]:
+            context=await state.get_data()
+            pending=context.get("pending_rank_files",[])
+            if not pending:
+                await message.answer("Пришлите XLSX по одному или вместе. ZIP тоже подходит.")
+                return
+            g=context["rank_group"]
+            file_id,label=pending[0]
+            if message.text.strip().casefold()=="пропустить":
+                text="Пропущено: "+label
+            else:
+                try:
+                    period(message.text)
+                except PeriodError as exc:
+                    await message.answer(f"{exc} Пример: 28.12.2026 или 01.12.2026 - 28.12.2026.")
+                    return
+                ok,text=await import_document(message,g,file_id,message.text+".xlsx")
+                if not ok:
+                    await message.answer(text+"\n"+prompt(pending))
+                    return
+            pending=pending[1:]
+            await state.update_data(pending_rank_files=pending)
+            await message.answer(text+("\n"+prompt(pending) if pending else ""),reply_markup=keyboard(g))
 
     @dp.message(Mode.query,F.text)
     async def search(message,state):
@@ -514,5 +578,5 @@ def register_rank_control(dp,get_tags,resolve):
             await message.answer("Пример: 150 3,8 30 3,58")
             return
         options(message.from_user.id,g,cfg)
-        await state.clear()
+        await state.set_state(Mode.upload)
         await message.answer("Настройки сохранены для группы "+g,reply_markup=keyboard(g))
